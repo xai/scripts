@@ -17,8 +17,18 @@
 #   sign  <kver>         MOK-sign an already-installed /boot/vmlinuz-<kver> (e.g. a mainline .deb)
 #   list                 show self-built kernels + their disk usage (dpkg-managed ones are hidden)
 #   remove <kver>        delete a self-built kernel; refuses the running one and dpkg-managed ones
+#   benchmark <ver|tarball> [config]
+#                        timed compile only: fresh source in a ramdisk (/tmp), fixed config
+#                        (defconfig, or a kbuild target like allmodconfig/allyesconfig), lowest
+#                        nice allowed without root; appends one row per run to KERNEL_BENCH_LOG.
+#                        No sudo, no prompts, installs nothing — repeat it for statistics.
+#                        all*config trees are big: run each once on disk (KERNEL_BENCH_DIR) to
+#                        log its size; later runs are checked against it before they start.
 #
-# Env overrides: MOK_DIR, KERNEL_BUILD_DIR, KERNEL_BUILD_LOG, JOBS, LOCALVERSION
+# Env overrides: MOK_DIR, KERNEL_BUILD_DIR, KERNEL_BUILD_LOG, JOBS, LOCALVERSION,
+#   KERNEL_BENCH_DIR, KERNEL_BENCH_LOG, KERNEL_BENCH_CONFIG (e.g. allmodconfig),
+#   KERNEL_BENCH_SCOPED=1 (keep the benchmark in the caller's cgroup instead of its own
+#   memory-capped systemd scope)
 set -euo pipefail
 
 MOK_DIR="${MOK_DIR:-$HOME/.config/kernel-signing}"
@@ -29,6 +39,9 @@ BUILD_DIR="${KERNEL_BUILD_DIR:-$HOME/kernel-build}"
 JOBS="${JOBS:-$(nproc)}"
 LOCALVERSION="${LOCALVERSION:-}"
 BUILD_LOG="${KERNEL_BUILD_LOG:-$HOME/kernel-build-times.csv}"
+BENCH_DIR="${KERNEL_BENCH_DIR:-/tmp}"
+BENCH_LOG="${KERNEL_BENCH_LOG:-$HOME/kernel-bench-times.csv}"
+BENCH_CONFIG="${KERNEL_BENCH_CONFIG:-defconfig}"
 
 die()  { echo "ERROR: $*" >&2; exit 1; }
 info() { printf '\033[1;34m>>\033[0m %s\n' "$*"; }
@@ -50,6 +63,37 @@ sudo_keepalive() {
   trap 'kill "$SUDO_KEEPALIVE_PID" 2>/dev/null || true' EXIT
 }
 
+cpu_model() {
+  local cpu
+  cpu="$(LC_ALL=C lscpu 2>/dev/null | sed -n 's/^Model name:[[:space:]]*//p' | head -1)" || true
+  if [[ -z "$cpu" ]]; then
+    cpu="$(sed -n 's/^model name[[:space:]]*:[[:space:]]*//p' /proc/cpuinfo 2>/dev/null | head -1)" || true
+  fi
+  printf '%s' "$cpu"
+}
+
+mem_total() { awk '/^MemTotal:/ {printf "%.1fGiB", $2/1048576}' /proc/meminfo 2>/dev/null || true; }
+
+# cpu0's governor/EPP, e.g. powersave/balance_performance — what power profiles switch
+cpufreq_state() {
+  local d=/sys/devices/system/cpu/cpu0/cpufreq gov epp
+  gov="$(cat "$d/scaling_governor" 2>/dev/null)" || true
+  epp="$(cat "$d/energy_performance_preference" 2>/dev/null)" || true
+  printf '%s%s' "${gov:-unknown}" "${epp:+/$epp}"
+}
+
+# yes = a mains/USB-C supply is online, no = on battery, n/a = no such supply (desktop).
+# Filtering on type skips peripheral batteries (mice etc.), which report 'online' too.
+ac_power() {
+  local d state=n/a
+  for d in /sys/class/power_supply/*; do
+    [[ -r "$d/online" && "$(cat "$d/type" 2>/dev/null)" =~ ^(Mains|USB)$ ]] || continue
+    [[ "$(cat "$d/online")" == 1 ]] && { echo yes; return; }
+    state=no
+  done
+  echo "$state"
+}
+
 # Append one row (date, host, kernel version, CPU/mem, duration) to a CSV in $HOME
 # so compile times stay comparable across machines + kernels. Header written once.
 log_build_time() {
@@ -59,11 +103,8 @@ log_build_time() {
   host="$(hostname)"
   cores="$(nproc)"
   src="$(basename -- "$arg")"
-  cpu="$(LC_ALL=C lscpu 2>/dev/null | sed -n 's/^Model name:[[:space:]]*//p' | head -1)" || true
-  if [[ -z "$cpu" ]]; then
-    cpu="$(sed -n 's/^model name[[:space:]]*:[[:space:]]*//p' /proc/cpuinfo 2>/dev/null | head -1)" || true
-  fi
-  mem="$(awk '/^MemTotal:/ {printf "%.1fGiB", $2/1048576}' /proc/meminfo 2>/dev/null)" || true
+  cpu="$(cpu_model)"
+  mem="$(mem_total)"
   hms="$(printf '%d:%02d:%02d' $((seconds/3600)) $((seconds%3600/60)) $((seconds%60)))"
   mkdir -p "$(dirname -- "$BUILD_LOG")"
   [[ -f "$BUILD_LOG" ]] || \
@@ -71,6 +112,53 @@ log_build_time() {
   printf '%s,%s,%s,"%s","%s",%s,%s,%s,%s,%s\n' \
     "$ts" "$host" "$krel" "$src" "$cpu" "$cores" "$JOBS" "$mem" "$seconds" "$hms" >>"$BUILD_LOG"
   info "Compile time: ${hms} (${seconds}s) — logged to $BUILD_LOG"
+}
+
+# Benchmark runs get their own CSV, with the conditions that move compile times (running
+# kernel, compiler, priority, power state, ramdisk or not, what the config enabled)
+# recorded next to the result, plus the size of the tree the build left.
+BENCH_HEADER='timestamp,host,running_kernel,kernel_release,config,cpu_model,cores,jobs,nice,mem_total,gcc,cpufreq,ac_power,build_fs,compile_seconds,config_y,config_m,tree_gib'
+
+log_bench_time() {
+  local krel="$1" niceness="$2" fs="$3" seconds="$4" config_y="$5" config_m="$6" tree_gib="$7" gcc_ver
+  gcc_ver="$(gcc -dumpfullversion 2>/dev/null)" || true
+  mkdir -p "$(dirname -- "$BENCH_LOG")"
+  [[ -f "$BENCH_LOG" ]] || echo "$BENCH_HEADER" >"$BENCH_LOG"
+  printf '%s,%s,%s,%s,%s,"%s",%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
+    "$(date -Is)" "$(hostname)" "$(uname -r)" "$krel" "$BENCH_CONFIG" "$(cpu_model)" "$(nproc)" \
+    "$JOBS" "$niceness" "$(mem_total)" "$gcc_ver" "$(cpufreq_state)" "$(ac_power)" "$fs" "$seconds" \
+    "$config_y" "$config_m" "$tree_gib" >>"$BENCH_LOG"
+  info "Compile time: ${seconds}s ($krel $BENCH_CONFIG, jobs=$JOBS, nice=$niceness, tree ${tree_gib} GiB) — logged to $BENCH_LOG"
+}
+
+# Largest tree (GiB) an earlier run of $BENCH_CONFIG left, empty if none was logged.
+logged_tree_gib() {
+  [[ -f "$BENCH_LOG" ]] || return 0
+  awk -F, -v c="$BENCH_CONFIG" \
+    'NR > 1 && $5 == c && $NF + 0 > m { m = $NF + 0 } END { if (m) print m }' "$BENCH_LOG"
+}
+
+# all*config trees take tens of GB. One that outgrows its directory fails the build late; in
+# a ramdisk it is also RAM the compiler jobs need, and spilling into swap skews the timing.
+# So check before extracting, against the largest tree this config logged (+10%). Without
+# one only a disk run can find out, so an unsized all*config refuses to start in RAM.
+check_bench_space() {
+  local fs="$1" ramdisk=no need need_kib avail_kib mem_kib
+  [[ "$fs" == tmpfs || "$fs" == ramfs ]] && ramdisk=yes
+  need="$(logged_tree_gib)"
+  if [[ -z "$need" ]]; then
+    [[ "$ramdisk" == yes && "$BENCH_CONFIG" =~ ^all(yes|mod)config$ ]] || return 0
+    die "no logged $BENCH_CONFIG run yet, so its tree size is unknown — run it once on disk (KERNEL_BENCH_DIR=$BUILD_DIR), which logs the size"
+  fi
+  need_kib="$(awk -v g="$need" 'BEGIN { printf "%d", g * 1.1 * 1048576 }')"
+  avail_kib="$(df --output=avail -k "$BENCH_DIR" | tail -n 1)"
+  ((avail_kib >= need_kib)) \
+    || die "$BENCH_CONFIG needs ~$((need_kib / 1048576)) GiB, $BENCH_DIR has $((avail_kib / 1048576)) GiB free"
+  [[ "$ramdisk" == yes ]] || return 0
+  # on top of the tree, ~0.5 GiB per compiler job (rough; KASAN-instrumented ones run fat)
+  mem_kib="$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo)"
+  ((mem_kib - JOBS * 524288 >= need_kib)) \
+    || die "$BENCH_CONFIG needs ~$((need_kib / 1048576)) GiB of RAM for its tree + ~$((JOBS / 2)) GiB for $JOBS jobs, $((mem_kib / 1048576)) GiB is available — free memory or build on disk (KERNEL_BENCH_DIR)"
 }
 
 require_mok() {
@@ -126,6 +214,33 @@ cmd_sign() {
   info "Done. Reboot and pick $kver from the GRUB menu."
 }
 
+# <version|tarball> -> path of a local kernel tarball in $TARBALL; versions are downloaded
+# from kernel.org into $BUILD_DIR once and reused from there.
+fetch_tarball() {
+  local arg="$1"
+  mkdir -p "$BUILD_DIR"
+  if [[ -f "$arg" ]]; then
+    TARBALL="$(readlink -f "$arg")"
+    return 0
+  fi
+  local ver="$arg" major="${arg%%.*}" url
+  if [[ "$ver" == *rc* ]]; then
+    # release candidates are git snapshots, not on the stable CDN
+    url="https://git.kernel.org/torvalds/t/linux-${ver}.tar.gz"
+    TARBALL="$BUILD_DIR/linux-${ver}.tar.gz"
+  else
+    # kernel.org names the first release of a series 'X.Y', not 'X.Y.0'
+    local rel="${ver%.0}"
+    url="https://cdn.kernel.org/pub/linux/kernel/v${major}.x/linux-${rel}.tar.xz"
+    TARBALL="$BUILD_DIR/linux-${rel}.tar.xz"
+  fi
+  if [[ ! -f "$TARBALL" ]]; then
+    info "Downloading $url"
+    if command -v curl >/dev/null; then curl -fL --retry 3 -o "$TARBALL" "$url"; else wget -O "$TARBALL" "$url"; fi \
+      || die "download failed (HTTP error). Check https://www.kernel.org for the current version (first release of a series is 'X.Y', not 'X.Y.0'), or pass a tarball path."
+  fi
+}
+
 cmd_build() {
   local arg="${1:?usage: $0 build <version|tarball>   (e.g. 7.1.0, or ./linux-7.1-rc1.tar.gz)}"
   need make; need gcc; need tar; need dracut; need openssl; need pahole dwarves
@@ -136,28 +251,8 @@ cmd_build() {
   sudo apt-get install -y --no-install-recommends \
     build-essential flex bison libssl-dev libelf-dev libdw-dev bc kmod cpio zstd sbsigntool dracut
 
-  mkdir -p "$BUILD_DIR"
-  local tarball
-  if [[ -f "$arg" ]]; then
-    tarball="$(readlink -f "$arg")"
-  else
-    local ver="$arg" major="${arg%%.*}" url
-    if [[ "$ver" == *rc* ]]; then
-      # release candidates are git snapshots, not on the stable CDN
-      url="https://git.kernel.org/torvalds/t/linux-${ver}.tar.gz"
-      tarball="$BUILD_DIR/linux-${ver}.tar.gz"
-    else
-      # kernel.org names the first release of a series 'X.Y', not 'X.Y.0'
-      local rel="${ver%.0}"
-      url="https://cdn.kernel.org/pub/linux/kernel/v${major}.x/linux-${rel}.tar.xz"
-      tarball="$BUILD_DIR/linux-${rel}.tar.xz"
-    fi
-    if [[ ! -f "$tarball" ]]; then
-      info "Downloading $url"
-      if command -v curl >/dev/null; then curl -fL --retry 3 -o "$tarball" "$url"; else wget -O "$tarball" "$url"; fi \
-        || die "download failed (HTTP error). Check https://www.kernel.org for the current version (first release of a series is 'X.Y', not 'X.Y.0'), or pass a tarball path."
-    fi
-  fi
+  fetch_tarball "$arg"
+  local tarball="$TARBALL"
 
   local srcdir="$BUILD_DIR/$(tar tf "$tarball" | head -1 | cut -d/ -f1)"
   if [[ -d "$srcdir" ]]; then
@@ -235,6 +330,114 @@ cmd_build() {
  Once $krel has proven itself:  $0 list  /  $0 remove <old-kver>  frees the disk.
 ============================================================================
 EOF
+}
+
+# A benchmark must never cost the rest of the machine its processes. So it re-runs itself in
+# a systemd scope capped 4 GiB below the memory available at the start, without swap: a build
+# that outgrows the cap is OOM-killed inside the scope only, and systemd-oomd, which kills
+# whole (terminal) scopes under memory pressure, doesn't count it against the caller's.
+# OOMPolicy=continue keeps the scope, and a caller like experify, alive: the run just fails.
+BENCH_CGROUP=""
+bench_scope() {
+  if [[ -n "${KERNEL_BENCH_SCOPED:-}" ]]; then
+    # Inside the scope. The cap needs cgroup v2 with the memory controller delegated to the
+    # user's systemd; without that, systemd accepts MemoryMax but nothing enforces it.
+    BENCH_CGROUP="/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)"
+    local max; max="$(cat "$BENCH_CGROUP/memory.max" 2>/dev/null)" || true
+    if [[ "$max" =~ ^[0-9]+$ ]]; then
+      info "Running in a systemd scope capped at $((max / 1073741824)) GiB, without swap"
+    else
+      warn "this systemd scope enforces no memory cap (cgroup v1, or memory not delegated)"
+    fi
+    return 0
+  fi
+  local avail_kib cap_mib props
+  avail_kib="$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo)"
+  cap_mib=$((avail_kib / 1024 - 4096))
+  ((cap_mib >= 4096)) || die "only $((avail_kib / 1048576)) GiB of memory available — too little to benchmark safely"
+  props=(-p MemoryMax="${cap_mib}M" -p MemorySwapMax=0 -p OOMPolicy=continue)
+  # Probe first: without a user session, or with a systemd that lacks one of these properties
+  # for scopes, systemd-run fails, and an uncapped run beats none.
+  if ! command -v systemd-run >/dev/null \
+    || ! systemd-run --user --scope --quiet "${props[@]}" -- true >/dev/null 2>&1; then
+    warn "can't start a memory-capped systemd scope — running without a cap"
+    return 0
+  fi
+  KERNEL_BENCH_SCOPED=1 exec systemd-run --user --scope --quiet "${props[@]}" \
+    -- "$BASH" "$(readlink -f -- "$0")" benchmark "$@"
+}
+
+# Compile-only timing run for comparing machines/kernels. Unlike 'build' it uses a fixed
+# config (defconfig unless given): the running kernel's config differs per machine and its
+# full distro build would hardly fit in a ramdisk. Repeated runs + statistics are the
+# caller's job.
+cmd_benchmark() {
+  local arg="${1:?usage: $0 benchmark <version|tarball> [config]   (e.g. 7.1.0 allmodconfig)}"
+  bench_scope "$@"
+  # should memory still run out machine-wide, the OOM killer picks this build's jobs first
+  # (raising one's own oom_score_adj needs no root; make and the compilers inherit it)
+  { echo 1000 >"/proc/$$/oom_score_adj"; } 2>/dev/null || warn "could not raise oom_score_adj"
+  BENCH_CONFIG="${2:-$BENCH_CONFIG}"
+  need make; need gcc; need tar; need flex; need bison; need bc
+  [[ "$BENCH_CONFIG" == *config ]] \
+    || die "config must be a kbuild config target (defconfig, allmodconfig, ...), not '$BENCH_CONFIG'"
+  # fail now, not after a build that may take an hour
+  [[ ! -f "$BENCH_LOG" || "$(head -n 1 "$BENCH_LOG")" == "$BENCH_HEADER" ]] \
+    || die "$BENCH_LOG has other columns than this version writes — move it aside or add the missing ones"
+
+  # Without root, nice only goes down to 20 - RLIMIT_NICE: lift the soft limit to the hard
+  # one and take the lowest value it allows. The stock limit is 0, which allows no boost at
+  # all; the CSV records the nice actually reached. Set on this script itself, so make and
+  # every compiler job inherit it.
+  local hard target
+  hard="$(ulimit -He)"
+  if [[ "$hard" == unlimited ]] || ((hard > 40)); then target=-20; else target=$((20 - hard)); fi
+  if ((target < $(nice))); then
+    ulimit -Se "$hard"
+    renice --priority "$target" -p $$ >/dev/null || warn "renice to $target failed — staying at nice $(nice)"
+  fi
+
+  fetch_tarball "$arg"
+  local fs; fs="$(findmnt -no FSTYPE -T "$BENCH_DIR" 2>/dev/null)" || true
+  [[ "$fs" == tmpfs || "$fs" == ramfs ]] \
+    || warn "$BENCH_DIR is on ${fs:-an unknown filesystem}, not a ramdisk — disk I/O will be part of the timing (KERNEL_BENCH_DIR=<tmpfs dir>)"
+  check_bench_space "$fs"
+  local work; work="$(mktemp -d "$BENCH_DIR/kernel-bench.XXXXXX")"
+  # shellcheck disable=SC2064  # expand now: $work is local and gone by the time EXIT fires
+  trap "rm -rf -- $(printf %q "$work")" EXIT
+  # Extract afresh rather than copy the tree in $BUILD_DIR: that one still holds the
+  # objects of the last 'build', so make would barely compile anything.
+  info "Extracting $TARBALL into $work"
+  mkdir "$work/src"
+  tar -C "$work/src" --strip-components=1 -xf "$TARBALL"
+  cd "$work/src"
+  make -s "$BENCH_CONFIG" >/dev/null
+  # all*config enable whatever the toolchain supports (Rust, GCC plugins, ...), so the same
+  # config name can mean different builds on different machines; the counts show it
+  local config_y config_m
+  config_y="$(grep -c '=y$' .config)" || true
+  config_m="$(grep -c '=m$' .config)" || true
+
+  local krel niceness start end us tree_gib
+  krel="$(make -s kernelrelease)"
+  niceness="$(nice)"
+  info "Compiling $krel ($BENCH_CONFIG, jobs=$JOBS, nice=$niceness); follow with: tail -f $work/build.log"
+  start="${EPOCHREALTIME//[!0-9]/}"  # µs; strip the decimal separator, which is locale-dependent
+  # a ccache wrapper posing as gcc in PATH would turn every run after the first into cache hits
+  if ! CCACHE_DISABLE=1 make -j"$JOBS" >"$work/build.log" 2>&1; then
+    tail -n 25 "$work/build.log" >&2
+    cp "$work/build.log" "$BUILD_DIR/benchmark-failed.log"
+    local ooms=""
+    [[ -n "$BENCH_CGROUP" ]] && ooms="$(awk '$1 == "oom_kill" { print $2 }' "$BENCH_CGROUP/memory.events" 2>/dev/null)" || true
+    ((${ooms:-0} == 0)) \
+      || die "benchmark build OOM-killed inside its memory cap ($ooms kills) — free memory or build on disk (KERNEL_BENCH_DIR); log: $BUILD_DIR/benchmark-failed.log"
+    die "benchmark build failed, full log: $BUILD_DIR/benchmark-failed.log (missing deps? apt install build-essential flex bison libssl-dev libelf-dev bc)"
+  fi
+  end="${EPOCHREALTIME//[!0-9]/}"
+  us=$((end - start))
+  tree_gib="$(du -sk . | awk '{ printf "%.1f", $1 / 1048576 }')"
+  log_bench_time "$krel" "$niceness" "${fs:-unknown}" "$(printf '%d.%03d' $((us / 1000000)) $((us % 1000000 / 1000)))" \
+    "$config_y" "$config_m" "$tree_gib"
 }
 
 # 'build' installs plain files that no dpkg package owns; distro kernels are
@@ -335,5 +538,6 @@ case "${1:-help}" in
   sign)      shift; cmd_sign "$@" ;;
   list)      shift; cmd_list "$@" ;;
   remove)    shift; cmd_remove "$@" ;;
-  *) sed -n '3,32p' "$0"; exit 0 ;;
+  benchmark) shift; cmd_benchmark "$@" ;;
+  *) sed -n '3,/^BENCH_CONFIG=/p' "$0"; exit 0 ;;
 esac
