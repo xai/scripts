@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+#
+# turbo-log — switch the kernel's "energy_model: updating cpuN ..." lines on or off.
+#
+# intel_pstate rebuilds the Energy Model every time turbo is switched off or back on, and
+# kernel/power/energy_model.c logs one pr_debug line per CPU when that happens. Where
+# thermald throttles by toggling turbo (its intel_pstate cooling device), these lines are
+# the only record of when it did. They are dynamic debug, on by default, and flood the
+# journal, so a boot parameter (em.dyndbg=-p) usually turns them off. This turns them back
+# on for a measurement, such as a benchmark run, and off again afterwards. The setting
+# lasts until the next reboot.
+#
+# Needs root (debugfs), so it re-execs itself under sudo.
+
+set -euo pipefail
+
+CONTROL=/sys/kernel/debug/dynamic_debug/control
+SITE='file energy_model.c'
+
+usage() {
+  cat <<'EOF'
+turbo-log — switch the kernel's turbo-change log lines ("energy_model: updating cpuN")
+on or off. Each turbo off/on switch logs one line per CPU. Lasts until the next reboot.
+
+Usage: turbo-log [on|off|toggle|status]
+  on       log turbo changes
+  off      stop logging them
+  toggle   switch to the other state
+  status   show the state, the current turbo setting and how many lines this boot logged
+           (the default)
+  -h, --help  show this help
+
+Watch live:  journalctl -k -f -g 'energy_model: updating'
+EOF
+}
+
+cmd="${1:-status}"
+case "$cmd" in
+  on|off|toggle|status) ;;
+  -h|--help) usage; exit 0 ;;
+  *) usage >&2; exit 2 ;;
+esac
+
+if [[ ${EUID} -ne 0 ]]; then
+  exec sudo -- "$(readlink -f "$0")" "$@"
+fi
+
+[[ -w "$CONTROL" ]] || { echo "turbo-log: $CONTROL not available (debugfs not mounted, or no CONFIG_DYNAMIC_DEBUG)" >&2; exit 1; }
+
+# The flags of every dynamic-debug site in energy_model.c: "on" if all print, "off" if none
+# do, "mixed" otherwise.
+state() {
+  awk '$1 ~ /(^|\/)energy_model\.c:/ { n++; if ($3 ~ /p/) p++ }
+       END { if (!n) print "missing"; else if (p == n) print "on"; else if (!p) print "off"; else print "mixed" }' "$CONTROL"
+}
+
+set_state() {
+  local flag
+  [[ "$1" == on ]] && flag='+p' || flag='-p'
+  echo "$SITE $flag" >"$CONTROL"
+  echo "turbo-log: $1 ($(state))"
+}
+
+current="$(state)"
+[[ "$current" != missing ]] || { echo "turbo-log: no dynamic-debug site in energy_model.c on this kernel" >&2; exit 1; }
+
+case "$cmd" in
+  on|off) set_state "$cmd" ;;
+  toggle)
+    if [[ "$current" == on ]]; then set_state off; else set_state on; fi
+    ;;
+  status)
+    turbo=unknown
+    if [[ -r /sys/devices/system/cpu/intel_pstate/no_turbo ]]; then
+      [[ "$(cat /sys/devices/system/cpu/intel_pstate/no_turbo)" == 0 ]] && turbo=on || turbo=off
+    elif [[ -r /sys/devices/system/cpu/cpufreq/boost ]]; then
+      [[ "$(cat /sys/devices/system/cpu/cpufreq/boost)" == 1 ]] && turbo=on || turbo=off
+    fi
+    lines="$(journalctl -k -b -q -g 'energy_model: updating cpu' 2>/dev/null | wc -l)" || lines=0
+    echo "logging: $current"
+    echo "turbo:   $turbo"
+    echo "lines this boot: $lines (one per CPU per turbo change, $(nproc) CPUs)"
+    ;;
+esac
