@@ -53,6 +53,7 @@ Options:
                           (repeatable; heading text without the leading '#'s,
                           matched at any heading level)
       --no-template-check skip the repo issue/PR template comparison
+      --no-keyword-check  skip the PR closing-keyword check
   -h, --help              show this help and exit
 
 Download mode (gh-draft get): fetch an issue/PR from GitHub into a local
@@ -99,6 +100,16 @@ exactly one markdown template for the draft's type (.github/, docs/, or the
 root; ISSUE_TEMPLATE/ or PULL_REQUEST_TEMPLATE/ directories count), any of
 its headings missing from the body are listed and confirmation is asked.
 YAML issue forms and multi-template directories are not checked.
+
+A PR body's closing keywords (Fixes #12, Closes #12, Resolves #12, ...) are
+checked too, because GitHub applies them literally. Flagged, with a
+confirmation: keywords in a PR whose base is not the default branch (they do
+nothing there); a keyword after a negation in the same sentence ("does not
+fix #12" still closes #12); a list such as "Fixes #12, #13", which closes
+only #12; and, when the checkout is on the PR's branch, a commit message that
+closes an issue the body mentions without closing. A commit closing an issue
+the body doesn't mention at all is only noted. Code blocks, inline code and
+HTML comments are ignored, as GitHub ignores them.
 EOF
 }
 
@@ -327,6 +338,166 @@ template_check() {
     info "sections in $DRAFT, or pass --no-template-check."
     [[ "$DRY_RUN" == true ]] && return 0
     confirm "Publish without them?" || { info "Aborted; nothing published."; exit 0; }
+}
+
+# --- closing keywords (PRs) -------------------------------------------------
+
+# GitHub closes an issue when a PR body, or a commit message, that reaches the
+# default branch says "<keyword> <ref>" — whatever the words around it say.
+CLOSE_KW='(close[sd]?|fix(e[sd])?|resolve[sd]?)'
+ISSUE_REF='([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)?#[0-9]+|https://github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/issues/[0-9]+'
+CLOSE_RE="(^|[^[:alnum:]_])${CLOSE_KW}:?[[:space:]]+(${ISSUE_REF})"
+CLOSE_LIST_RE="${CLOSE_KW}:?[[:space:]]+(${ISSUE_REF})(([[:space:]]*,[[:space:]]*|[[:space:]]+and[[:space:]]+|[[:space:]]*&[[:space:]]*)(${ISSUE_REF}))+"
+
+# The body as GitHub reads it for keywords: without HTML comments, fenced code
+# blocks and inline code spans.
+prose_lines() {
+    awk '
+        {
+            s = $0
+            while (1) {
+                if (incmt) {
+                    i = index(s, "-->")
+                    if (i == 0) { s = ""; break }
+                    s = substr(s, i + 3); incmt = 0
+                } else {
+                    i = index(s, "<!--")
+                    if (i == 0) break
+                    j = index(substr(s, i), "-->")
+                    if (j == 0) { s = substr(s, 1, i - 1); incmt = 1; break }
+                    s = substr(s, 1, i - 1) substr(s, i + j + 2)
+                }
+            }
+            if (s ~ /^[[:space:]]*(```|~~~)/) { fence = !fence; next }
+            if (fence) next
+            gsub(/`[^`]*`/, "", s)
+            print s
+        }
+    '
+}
+
+# One reference per line in, one normalized reference per line out: issue
+# URLs become owner/repo#N, and owner/repo#N in the target repo becomes #N.
+norm_refs() {
+    local r
+    while IFS= read -r r; do
+        if [[ "$r" =~ ^https://github\.com/([^/]+/[^/]+)/issues/([0-9]+)$ ]]; then
+            r="${BASH_REMATCH[1]}#${BASH_REMATCH[2]}"
+        fi
+        if [[ "${r,,}" == "${REPO,,}#"* ]]; then r="#${r#*#}"; fi
+        printf '%s\n' "$r"
+    done
+}
+
+# Text on stdin -> the references it closes, normalized and unique.
+closed_refs() {
+    { grep -oiE "$CLOSE_RE" || true; } | { grep -oE "$ISSUE_REF" || true; } | norm_refs | sort -u
+}
+
+in_list() {
+    local x="$1"; shift
+    local y
+    for y in "$@"; do [[ "$y" == "$x" ]] && return 0; done
+    return 1
+}
+
+# The remote-tracking ref of BRANCH in the remote that points at $REPO (else
+# origin), or BRANCH itself; empty when none exists.
+base_ref() {
+    local remote="" name url ref
+    while read -r name url _; do
+        if [[ "${url,,}" =~ [:/]${REPO,,}(\.git)?/?$ ]]; then remote="$name"; break; fi
+    done < <(git remote -v 2>/dev/null)
+    for ref in ${remote:+"$remote/$1"} "origin/$1" "$1"; do
+        if git rev-parse --verify -q "$ref^{commit}" >/dev/null 2>&1; then
+            printf '%s\n' "$ref"
+            return 0
+        fi
+    done
+}
+
+keyword_check() {
+    [[ "$KEYWORD_CHECK" == true && "$TYPE" == "pr" ]] || return 0
+
+    local prose
+    prose=$(printf '%s\n' "$BODY" | prose_lines)
+    local body_closed=() mentioned=() warnings=() notes=()
+    mapfile -t body_closed < <(printf '%s\n' "$prose" | closed_refs)
+    mapfile -t mentioned < <(printf '%s\n' "$prose" | { grep -oE "$ISSUE_REF" || true; } | norm_refs | sort -u)
+
+    # A negation earlier in the same sentence changes nothing for GitHub.
+    local line rest seen m before sentence ref
+    while IFS= read -r line; do
+        rest="${line,,}" seen=""
+        while [[ "$rest" =~ $CLOSE_RE ]]; do
+            m="${BASH_REMATCH[0]}"
+            before="${rest%%"$m"*}"
+            sentence="${seen}${before}"
+            sentence="${sentence##*[.!?;]}"
+            if [[ "$sentence" =~ (^|[^a-z])(not|never|no|without|partially|partly)([^a-z]|$) || "$sentence" == *"n't"* ]]; then
+                ref=$(printf '%s\n' "$m" | grep -oE "$ISSUE_REF" | norm_refs)
+                warnings+=("$ref closes on merge despite the negation: \"$(printf '%s' "$line" | sed 's/^[[:space:]]*//')\". Write \"Part of $ref\" instead.")
+            fi
+            seen="${seen}${before}${m}"
+            rest="${rest#*"$m"}"
+        done
+    done < <(printf '%s\n' "$prose" | grep -iE "$CLOSE_RE" || true)
+
+    # "Fixes #12, #13" closes #12 only.
+    local list refs=() r
+    while IFS= read -r list; do
+        mapfile -t refs < <(printf '%s\n' "$list" | grep -oE "$ISSUE_REF" | norm_refs)
+        for r in "${refs[@]:1}"; do
+            in_list "$r" "${body_closed[@]}" && continue
+            warnings+=("\"$list\" closes ${refs[0]} only. Give $r its own keyword (\"Fixes ${refs[0]}, fixes $r\") if it should close too.")
+        done
+    done < <(printf '%s\n' "$prose" | grep -oiE "$CLOSE_LIST_RE" || true)
+
+    # Keywords close nothing on a merge into any other branch.
+    local default="" base="" head=""
+    default=$(gh repo view "$REPO" --json defaultBranchRef --jq '.defaultBranchRef.name' 2>/dev/null) || default=""
+    if [[ "$MODE" == "update" ]]; then
+        base=$(gh pr view "$NUMBER" --repo "$REPO" --json baseRefName --jq '.baseRefName' 2>/dev/null) || base=""
+        head=$(gh pr view "$NUMBER" --repo "$REPO" --json headRefName --jq '.headRefName' 2>/dev/null) || head=""
+    else
+        base=$(fm_token base)
+        base="${base:-$default}"
+        head=$(git symbolic-ref --short HEAD 2>/dev/null) || head=""
+    fi
+    if [[ -n "$default" && -n "$base" && "$base" != "$default" && ${#body_closed[@]} -gt 0 ]]; then
+        warnings+=("The base is '$base', not the default branch '$default', so ${body_closed[*]} will not close on merge. Write \"Part of\" and close by hand once it reaches '$default'.")
+    fi
+
+    # Commit messages close issues on their own once they reach the default
+    # branch. Only checkable from a checkout of the PR's branch.
+    local branch from c subject
+    branch=$(git symbolic-ref --short HEAD 2>/dev/null) || branch=""
+    if [[ -n "$branch" && "$branch" == "$head" && -n "$base" ]]; then
+        from=$(base_ref "$base")
+        if [[ -n "$from" ]]; then
+            while IFS= read -r c; do
+                subject=$(git log -1 --format=%s "$c")
+                while IFS= read -r r; do
+                    [[ -n "$r" ]] || continue
+                    in_list "$r" "${body_closed[@]}" && continue
+                    if in_list "$r" "${mentioned[@]}"; then
+                        warnings+=("Commit ${c:0:9} (\"$subject\") closes $r once it reaches the default branch, but the body does not close it. Reword the commit if the PR only partly fixes $r.")
+                    else
+                        notes+=("Commit ${c:0:9} (\"$subject\") closes $r once it reaches the default branch; the body does not mention $r.")
+                    fi
+                done < <(git log -1 --format=%B "$c" | closed_refs)
+            done < <(git rev-list "$from..HEAD" 2>/dev/null || true)
+        fi
+    fi
+
+    local w
+    for w in "${notes[@]}"; do info "Note: $w"; done
+    [[ ${#warnings[@]} -gt 0 ]] || return 0
+    info "Warning: the closing keywords in this PR may not do what the body says:"
+    for w in "${warnings[@]}"; do info "  - $w"; done
+    info "GitHub applies closing keywords literally. Fix $DRAFT (or the commits), or pass --no-keyword-check."
+    [[ "$DRY_RUN" == true ]] && return 0
+    confirm "Publish anyway?" || { info "Aborted; nothing published."; exit 0; }
 }
 
 # --- download (gh-draft get) ------------------------------------------------
@@ -810,6 +981,7 @@ DRY_RUN=false
 PRUNE_DEPS=false
 ALLOW_DONE=false
 TEMPLATE_CHECK=true
+KEYWORD_CHECK=true
 STRIP_SECTIONS=()
 POSITIONAL=()
 GET_MODE=false
@@ -838,6 +1010,7 @@ while [[ $# -gt 0 ]]; do
         --prune-deps)    PRUNE_DEPS=true; shift ;;
         --allow-done)    ALLOW_DONE=true; shift ;;
         --no-template-check) TEMPLATE_CHECK=false; shift ;;
+        --no-keyword-check)  KEYWORD_CHECK=false; shift ;;
         --strip-section) [[ $# -ge 2 ]] || die "$1 requires an argument"; STRIP_SECTIONS+=("$2"); shift 2 ;;
         -h|--help)       usage; exit 0 ;;
         --)              shift; POSITIONAL+=("$@"); break ;;
@@ -994,6 +1167,7 @@ fi
 # --- go ---------------------------------------------------------------------
 
 template_check
+keyword_check
 
 if [[ "$MODE" == "update" ]]; then
     run_update
