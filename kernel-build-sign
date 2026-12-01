@@ -17,6 +17,9 @@
 #   sign  <kver>         MOK-sign an already-installed /boot/vmlinuz-<kver> (e.g. a mainline .deb)
 #   list                 show self-built kernels + their disk usage (dpkg-managed ones are hidden)
 #   remove <kver>        delete a self-built kernel; refuses the running one and dpkg-managed ones
+#   check                compare the newest self-built kernel with kernel.org's releases and
+#                        print the build to run if its series has a newer release or reached
+#                        end of life. No sudo, installs nothing; exits 2 if it suggests one.
 #   benchmark <ver|tarball> [config]
 #                        timed compile only: fresh source in a ramdisk (/tmp), fixed config
 #                        (defconfig, or a kbuild target like allmodconfig/allyesconfig), lowest
@@ -532,6 +535,94 @@ cmd_remove() {
   info "Removed $kver. (Tarballs + source trees in $BUILD_DIR are untouched.)"
 }
 
+RELEASES_URL="https://www.kernel.org/releases.json"
+
+# Sortable number for a kernel.org version (7.3.7, 7.4, 7.4-rc5) or a kernel release
+# (7.3.7-foo, 7.4.0-rc5); whatever follows the version is ignored. A release candidate
+# sorts before its release. Prints nothing for anything else (linux-next tags).
+ver_key() {
+  [[ "$1" =~ ^([0-9]+)\.([0-9]+)(\.([0-9]+))?(-rc([0-9]+))? ]] || return 0
+  echo $((BASH_REMATCH[1] * 10**10 + BASH_REMATCH[2] * 10**7 + ${BASH_REMATCH[4]:-0} * 10**4 + ${BASH_REMATCH[6]:-9999}))
+}
+
+ver_series() { [[ "$1" =~ ^[0-9]+\.[0-9]+ ]] && echo "${BASH_REMATCH[0]}"; }
+
+# Compare the newest self-built kernel with what kernel.org maintains: a newer release of
+# its series, or its series' end of life, means an update. A newer stable series alone
+# doesn't — the old one keeps getting fixes until kernel.org marks it EOL.
+cmd_check() {
+  need jq
+  local json rows
+  if command -v curl >/dev/null; then json="$(curl -fsSL --max-time 30 "$RELEASES_URL")"; else json="$(wget -qO- --timeout=30 "$RELEASES_URL")"; fi \
+    || die "could not fetch $RELEASES_URL — offline?"
+  rows="$(jq -r '.releases[] | select(.moniker != "linux-next") | [.moniker, .version, .iseol, .released.isodate] | @tsv' <<<"$json")" \
+    || die "unexpected answer from $RELEASES_URL"
+  [[ -n "$rows" ]] || die "no releases in $RELEASES_URL"
+  local latest; latest="$(jq -r '.latest_stable.version // empty' <<<"$json")"
+  [[ -n "$(ver_key "$latest")" ]] || die "no latest stable version in $RELEASES_URL"
+
+  local kvers=() mine="" kver running
+  mapfile -t kvers < <(our_kernels)
+  for kver in "${kvers[@]}"; do
+    [[ -n "$(ver_key "$kver")" ]] || continue
+    if [[ -z "$mine" ]] || (($(ver_key "$kver") > $(ver_key "$mine"))); then mine="$kver"; fi
+  done
+  running="$(uname -r)"
+
+  # the table, and the newest entry of $mine's series (a final release can be listed as
+  # mainline and its first point release as stable at the same time)
+  local series="" key=0 top=0 best="" best_key=0 best_moniker="" best_eol="" best_date=""
+  local moniker ver eol date k mark
+  if [[ -n "$mine" ]]; then series="$(ver_series "$mine")"; key="$(ver_key "$mine")"; fi
+  info "Kernels on kernel.org:"
+  while IFS=$'\t' read -r moniker ver eol date; do
+    k="$(ver_key "$ver")"
+    [[ -n "$k" ]] || continue
+    ((k > top)) && top=$k
+    mark=""
+    [[ "$eol" == true ]] && mark="  end of life"
+    if [[ -n "$mine" && "$(ver_series "$ver")" == "$series" ]]; then
+      mark+="  <- $mine"
+      ((k > best_key)) && best="$ver" best_key=$k best_moniker="$moniker" best_eol="$eol" best_date="$date"
+    fi
+    printf '    %-9s %-10s %s%s\n' "$moniker" "$ver" "$date" "$mark"
+  done <<<"$rows"
+
+  if [[ -z "$mine" ]]; then
+    info "No self-built kernel installed (running $running). Latest stable: $latest — to build it: $0 build $latest"
+    return 0
+  fi
+  if [[ "$running" == "$mine" ]]; then
+    info "Newest self-built kernel: $mine (running)"
+  else
+    info "Newest self-built kernel: $mine — running $running, reboot into $mine to use it"
+  fi
+
+  local target=""
+  if [[ -z "$best" ]]; then
+    if ((key > top)); then
+      info "$mine is newer than anything kernel.org lists — nothing to update"
+      return 0
+    fi
+    warn "$series is end of life (kernel.org no longer lists it): it gets no more fixes"
+    target="$latest"
+  elif [[ "$best_eol" == true ]]; then
+    warn "$series is end of life since $best ($best_date): it gets no more fixes"
+    target="$latest"
+  elif ((key < best_key)); then
+    warn "$best is out ($best_date), newer than $mine"
+    target="$best"
+  else
+    info "Up to date: $mine is the latest $series $best_moniker release"
+    [[ "$best_moniker" == stable ]] && (($(ver_key "$latest") > key)) \
+      && info "Newer stable series: $latest — $series will reach end of life soon; to switch early: $0 build $latest"
+    return 0
+  fi
+  info "Update to $target:"
+  echo "    $0 build $target"
+  exit 2
+}
+
 case "${1:-help}" in
   mok-setup) shift; cmd_mok_setup "$@" ;;
   build)     shift; cmd_build "$@" ;;
@@ -539,5 +630,6 @@ case "${1:-help}" in
   list)      shift; cmd_list "$@" ;;
   remove)    shift; cmd_remove "$@" ;;
   benchmark) shift; cmd_benchmark "$@" ;;
+  check)     shift; cmd_check "$@" ;;
   *) sed -n '3,/^BENCH_CONFIG=/p' "$0"; exit 0 ;;
 esac
