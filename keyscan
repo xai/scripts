@@ -1,0 +1,1272 @@
+#!/usr/bin/env python3
+"""Find keys and connections that rest on algorithms in doubt since December 2026.
+
+In December 2026 an NSA advisory urged an accelerated move to post-quantum cryptography,
+citing discoveries by AI companies, without naming any algorithm as broken. The most widely
+shared reading is that 256-bit elliptic curves (P-256, and possibly Curve25519) are broken
+or much weaker by a classical attack, while RSA-3072 and P-384 hold as a stopgap. That is a
+reading, not a confirmed result. The statuses below follow it, so read the sources and
+weigh them yourself:
+  https://words.filippo.io/nsa-advisory/
+  https://www.netmeister.org/blog/curveballs.html
+  https://postquantum.com/security-pqc/nsa-post-quantum-advisory/
+  https://blog.google/security/keeping-https-connections-safe-in-chrome/
+
+Python 3 standard library only. It calls gpg, ssh, ssh-keygen, ssh-add, openssl, wg, nmcli
+and sudo where they are installed. Run it on the machine itself: it needs your keyring and
+~/.ssh, and some checks need the network.
+
+    keyscan [options]
+
+What it looks at. Everything is read-only: it never changes a key, a keyring, known_hosts
+or any other file. GnuPG lists keys with the trust model "always", so the trust database is
+never written, and a GnuPG home without a keyring is skipped rather than created.
+
+  local (default, --no-local skips it)
+      gpg   your secret keys with every subkey (--gpg-public adds every public key)
+      ssh   ~/.ssh: *.pub, private keys that have no .pub, authorized_keys, known_hosts
+            (summarised per key type), /etc/ssh/ssh_host_*_key.pub, keys loaded in the
+            ssh-agent that are not on disk (a card, a forwarded agent, a deleted file), and
+            the key exchange this machine's ssh client offers first
+      wg    active WireGuard interfaces, and WireGuard profiles at rest (NetworkManager,
+            wg-quick, systemd-networkd): whether each peer has a preshared key (needs --sudo;
+            without it only NetworkManager's profile names are listed). Tailscale
+      tls   the Syncthing device certificate
+  --sudo              also run `sudo -n` (never prompts) for root-only checks: WireGuard
+                      preshared keys and the local sshd's key exchange; on --host, every
+                      user's authorized_keys and the remote sshd's settings
+  --card              the OpenPGP smartcard (YubiKey) slots that hold a key
+  --gpg-key ID        a key from your keyring by id or fingerprint (repeatable)
+  --gpg-encrypted P   the recipients of an encrypted file, without decrypting it; a directory
+                      is searched for *.gpg* and *.pgp files and summarised per recipient key
+                      (repeatable)
+  --github USER       the account's SSH login keys, SSH signing keys and GPG keys (repeatable)
+  --github-org ORG    the same for every member of the org you can see
+  --github-repo O/R   the repo's deploy keys (needs admin rights on it)
+  --host [USER@]HOST  log in over ssh (BatchMode, no password prompts) and read
+                      ~/.ssh/authorized_keys, the host keys, and the key exchange that was
+                      negotiated. Only hosts named here are ever contacted, and only those
+                      already in known_hosts are logged into: for any other host only its
+                      host keys are fetched, with ssh-keyscan. The same holds for ProxyJump
+                      hosts, whose key exchange gets a row of its own (repeatable)
+  --tls HOST[:PORT]   a TLS handshake (port 443 by default): the key exchange group that was
+                      negotiated, and the key of every certificate the server sends (repeatable)
+  --cert FILE         an X.509 certificate file, PEM (every certificate in it) or DER (repeatable)
+
+  --problems          print only rows that need attention (suspect, weak, unknown, low)
+  --json | --markdown output format (default: an aligned table)
+
+Status, worst first:
+  suspect   a 256-bit elliptic curve (P-256, Curve25519: X25519 and Ed25519, secp256k1,
+            brainpoolP256r1) or a key exchange that rests on one. Every reading of the
+            December 2026 advisory names P-256; Curve25519 is named in some, not all
+  weak      weak regardless of the 2026 news: RSA, Elgamal or Diffie-Hellman below 2048 bits,
+            DSA, Diffie-Hellman with SHA-1, and an OpenPGP key whose newest binding signature
+            (subkey binding or user-ID self-signature) uses SHA-1, MD5 or RIPEMD-160
+  unknown   the algorithm could not be determined
+  low       RSA, Elgamal or Diffie-Hellman from 2048 to 3071 bits: fine for the curves, below
+            the interim bar
+  stopgap   RSA 3072 and up, P-384, P-521, the 448-bit curves: holds for now, but not
+            against a quantum computer
+  pq        post-quantum or a hybrid with a post-quantum part (ML-KEM, sntrup761, ML-DSA)
+
+Role: conf (confidentiality: encryption subkeys, key exchange, VPN handshakes, which stored
+ciphertext and recorded traffic depend on, so the urgent class) or auth (signatures, logins,
+host keys, certificates: only usable live, once someone has the attack).
+
+What a TLS or ssh check shows is what this client and that server agreed on. A server that
+supports a hybrid only gets to pick it if this client offers it (OpenSSL 3.5 and OpenSSH 10
+do by default).
+
+The output is about you: key ids, key comments (often user@host), host names, file paths
+and the start of WireGuard peer keys. Keep it out of public issues and chats. Nothing is
+sent anywhere except to the hosts you name with --host and --tls, and to GitHub for the
+--github options (with your GITHUB_TOKEN, GH_TOKEN or `gh auth token` if there is one).
+
+Not yet tested end to end: --card, --host with --sudo, and the --sudo check of WireGuard
+profiles on a real machine.
+
+Exit status: 1 if any row is suspect or weak, 0 if none, 2 on a usage error.
+"""
+import argparse
+import base64
+import ipaddress
+import json
+import os
+import re
+import shlex
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ORDER = ["suspect", "weak", "unknown", "low", "stopgap", "pq"]
+
+CURVES_256 = {"nistp256", "secp256r1", "prime256v1", "p-256", "p256",
+              "cv25519", "curve25519", "x25519", "ed25519", "ed25519-legacy",
+              "secp256k1", "brainpoolp256r1", "brainpoolp256r1tls13"}
+CURVES_BIG = {"nistp384", "secp384r1", "p-384", "nistp521", "secp521r1", "p-521",
+              "cv448", "x448", "ed448", "brainpoolp384r1", "brainpoolp512r1",
+              "brainpoolp384r1tls13", "brainpoolp512r1tls13"}
+CURVE_NAME = {"nistp256": "P-256", "secp256r1": "P-256", "prime256v1": "P-256", "p256": "P-256",
+              "nistp384": "P-384", "secp384r1": "P-384", "nistp521": "P-521", "secp521r1": "P-521",
+              "cv25519": "Curve25519 (X25519)", "x25519": "Curve25519 (X25519)",
+              "curve25519": "Curve25519", "ed25519": "Curve25519 (Ed25519)",
+              "ed25519-legacy": "Curve25519 (Ed25519)", "cv448": "Curve448 (X448)",
+              "x448": "Curve448 (X448)", "ed448": "Curve448 (Ed448)"}
+PQ_MARKERS = ("mlkem", "ml-kem", "kyber", "ky768", "ky1024", "sntrup", "mldsa", "ml-dsa",
+              "slhdsa", "slh-dsa")
+
+# OpenPGP public-key algorithm ids. 25-28 are RFC 9580. 8 is how GnuPG 2.5 shows its
+# ML-KEM (Kyber) composite; 30-36 are the ids of the OpenPGP PQC draft.
+GPG_ALGO = {1: "rsa", 2: "rsa", 3: "rsa", 16: "elg", 20: "elg", 17: "dsa", 18: "ecdh",
+            19: "ecdsa", 22: "eddsa", 25: "x25519", 26: "x448", 27: "ed25519", 28: "ed448",
+            8: "pq", 30: "pq", 31: "pq", 32: "pq", 33: "pq", 34: "pq", 35: "pq", 36: "pq"}
+GPG_IMPLIED_CURVE = {"x25519": "cv25519", "x448": "cv448", "ed25519": "ed25519", "ed448": "ed448"}
+
+ROWS = []
+SSH_BLOBS = set()      # every SSH public key blob already reported, so the agent adds only new ones
+
+
+def add(status, role, source, what, ident="", note=""):
+    ROWS.append(row(status, role, source, what, ident, note))
+
+
+# Comments, file names and host output come from other people's files and servers: control
+# characters (a carriage return, a terminal escape sequence) would let them rewrite the table.
+CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def row(status, role, source, what, ident="", note=""):
+    clean = lambda v: CONTROL.sub("?", str(v))
+    return {"status": status, "role": role, "source": clean(source), "what": clean(what),
+            "id": clean(ident), "note": clean(note)}
+
+
+def run(cmd, stdin=None, timeout=60, env=None, detach=False):
+    """(returncode, stdout, stderr); (127, '', reason) if the program is missing or hangs.
+
+    detach runs it without a controlling terminal, so nothing can prompt on /dev/tty.
+    Not for sudo: its cached credentials are tied to the terminal.
+
+    Output is decoded as UTF-8 (bad bytes replaced) without newline translation: text mode
+    would turn a lone \r into a line break, and remote output relies on its line framing."""
+    if not shutil.which(cmd[0]):
+        return 127, "", f"{cmd[0]} not found"
+    try:
+        r = subprocess.run(cmd, input=None if stdin is None else stdin.encode(), capture_output=True,
+                           timeout=timeout, stdin=None if stdin is not None else subprocess.DEVNULL,
+                           env=env, start_new_session=detach)
+        return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
+    except subprocess.TimeoutExpired:
+        return 124, "", f"{cmd[0]} timed out"
+
+
+def last_line(text, width=70):
+    lines = [l for l in (text or "").strip().splitlines() if l.strip()]
+    return lines[-1][:width] if lines else ""
+
+
+# ------------------------------------------------------------------ classification
+
+def by_size(bits):
+    if not bits:
+        return "unknown"
+    return "weak" if bits < 2048 else "low" if bits < 3072 else "stopgap"
+
+
+def by_curve(curve):
+    c = (curve or "").lower()
+    if any(m in c for m in PQ_MARKERS):
+        return "pq", curve
+    if c in CURVES_256:
+        return "suspect", CURVE_NAME.get(c, curve)
+    if c in CURVES_BIG:
+        return "stopgap", CURVE_NAME.get(c, curve)
+    return "unknown", curve or "curve not shown"
+
+
+def by_kex(name):
+    """An SSH key exchange name."""
+    n = (name or "").lower()
+    if any(m in n for m in PQ_MARKERS):
+        return "pq"
+    if "curve25519" in n or "nistp256" in n or "secp256k1" in n:
+        return "suspect"
+    if "nistp384" in n or "nistp521" in n or "curve448" in n:
+        return "stopgap"
+    if n.startswith("diffie-hellman-group-exchange-"):
+        # the server picks the group; OpenSSH clients accept 2048 bits and up
+        return "weak" if n.endswith("-sha1") else "low"
+    m = re.match(r"diffie-hellman-group(\d+)-", n)
+    if m:
+        group = int(m.group(1))
+        if group == 1 or n.endswith("-sha1"):
+            return "weak"
+        return "low" if group == 14 else "stopgap"          # 14 is 2048 bits, 15-18 are 3072-8192
+    return "unknown"
+
+
+def by_group(name):
+    """A TLS key exchange group name, as OpenSSL prints it."""
+    n = (name or "").lower()
+    m = re.match(r"ffdhe(\d+)$", n)
+    if m:
+        return by_size(int(m.group(1)))
+    return by_curve(n)[0]
+
+
+# ------------------------------------------------------------------ OpenPGP
+
+WEAK_HASH = {1: "MD5", 2: "SHA-1", 3: "RIPEMD-160"}     # OpenPGP hash algorithm ids
+
+
+def worse(a, b):
+    return a if ORDER.index(a) <= ORDER.index(b) else b
+
+
+def gpg_rows(colon_text, source, only_ids=None):
+    """Rows for every primary key and subkey in `gpg --with-colons` output (not added to ROWS).
+
+    With --with-sig-list in the output, a key whose newest binding signature uses a weak hash
+    is weak whatever its algorithm: a subkey by its newest subkey binding (class 0x18), a primary
+    key by the newest self-signature on each user ID it has not revoked. Signatures are listed,
+    not checked; only those issued by the primary key itself count."""
+    keys, cur, primary, uid = [], None, None, None
+    for line in colon_text.splitlines():
+        f = line.split(":")
+        if f[0] in ("pub", "sec", "sub", "ssb") and len(f) > 11:
+            cur = {"kind": f[0], "validity": f[1], "bits": int(f[2] or 0), "algo": int(f[3] or 0),
+                   "keyid": f[4], "caps": f[11], "curve": f[16] if len(f) > 16 else "",
+                   "token": f[14] if len(f) > 14 else "", "fpr": "", "uid": "",
+                   "uid_sigs": [], "binding": None}
+            keys.append(cur)
+            uid = None
+            if f[0] in ("pub", "sec"):
+                primary = cur
+        elif f[0] == "fpr" and cur is not None and not cur["fpr"]:
+            cur["fpr"] = f[9]
+        elif f[0] == "uid" and primary is not None:
+            if not primary["uid"]:
+                primary["uid"] = f[9]
+            uid = None if f[1] == "r" else {"latest": None}
+            if uid is not None:
+                primary["uid_sigs"].append(uid)
+        elif f[0] == "sig" and primary is not None and len(f) > 15 and f[1] != "-":
+            if f[4] != primary["keyid"]:
+                continue                                  # someone else's certification
+            sig = (int(f[5] or 0), int(f[15] or 0))
+            cls = f[10][:2]
+            if cls == "18" and cur is not primary:
+                if not cur["binding"] or sig[0] >= cur["binding"][0]:
+                    cur["binding"] = sig
+            elif cls in ("10", "11", "12", "13") and uid is not None:
+                if not uid["latest"] or sig[0] >= uid["latest"][0]:
+                    uid["latest"] = sig
+    out, primary = [], None
+    for k in keys:
+        if k["kind"] in ("pub", "sec"):
+            primary = k
+        if only_ids and not any(i.upper() in (k["keyid"], k["fpr"]) or k["fpr"].endswith(i.upper())
+                                for i in only_ids):
+            continue
+        fam = GPG_ALGO.get(k["algo"], "unknown")
+        if fam == "pq":
+            status, what = "pq", f"post-quantum algo {k['algo']}"
+        elif fam in ("rsa", "elg"):
+            status, what = by_size(k["bits"]), f"{fam.upper()}-{k['bits']}"
+        elif fam == "dsa":
+            status, what = "weak", f"DSA-{k['bits']}"
+        elif fam == "unknown":
+            status, what = "unknown", f"algo {k['algo']}"
+        else:
+            status, name = by_curve(k["curve"] or GPG_IMPLIED_CURVE.get(fam, ""))
+            what = f"{fam.upper()} {name}"
+        own = "".join(c for c in k["caps"] if c.islower())
+        role = "conf" if "e" in own else "auth"
+        notes = [f"can {own}" if own else ""]
+        if k["validity"] in ("r", "e"):
+            notes.append({"r": "revoked", "e": "expired"}[k["validity"]])
+        if k["kind"] in ("sec", "ssb") and k["token"] not in ("", "+"):
+            notes.append("secret part not here" if k["token"] == "#" else "on a card")
+        if k["binding"] and k["binding"][1] in WEAK_HASH:
+            status = worse(status, "weak")
+            notes.append(f"{WEAK_HASH[k['binding'][1]]} subkey binding: re-sign it")
+        weak_uids = {WEAK_HASH[u["latest"][1]] for u in k["uid_sigs"]
+                     if u["latest"] and u["latest"][1] in WEAK_HASH}
+        if weak_uids:
+            status = worse(status, "weak")
+            notes.append(f"{'/'.join(sorted(weak_uids))} user-ID self-signature: re-sign it")
+        p = primary or k
+        ident = k["keyid"] + ("" if k is p else f" (sub of {p['keyid']})")
+        out.append(row(status, role, source, what, ident, ", ".join(n for n in notes + [p["uid"]] if n)))
+    return out
+
+
+def has_keys(colon_text):
+    return any(l.split(":")[0] in ("pub", "sec") for l in colon_text.splitlines())
+
+
+# Listing keys must not change the keyring it audits: the trust model "always" keeps gpg from
+# creating or updating trustdb.gpg (revoked and expired keys are still marked r and e), and a
+# home without a keyring is never listed, because gpg would create pubring.kbx in it.
+GPG = ["gpg", "--batch", "--no-auto-check-trustdb", "--trust-model", "always"]
+
+
+def gpg_home():
+    return Path(os.environ.get("GNUPGHOME") or Path.home() / ".gnupg")
+
+
+def gpg_initialized():
+    return any((gpg_home() / n).exists() for n in ("pubring.kbx", "pubring.gpg", "public-keys.d"))
+
+
+def gpg_list(args, homedir=None):
+    """(returncode, stdout, stderr) of a colon listing; homedir None is the user's keyring."""
+    if homedir is None and not gpg_initialized():
+        return 2, "", f"no GnuPG keyring in {gpg_home()}"
+    cmd = GPG + ["--with-colons", "--fixed-list-mode", "--with-sig-list"]
+    if homedir:
+        cmd += ["--homedir", homedir]
+    return run(cmd + args)
+
+
+def show_colons(armored_or_paths):
+    """(colon output, stderr) for keys in files or armored text, without touching the keyring."""
+    with tempfile.TemporaryDirectory() as home:
+        os.chmod(home, 0o700)
+        if isinstance(armored_or_paths, str):
+            rc, out, err = run(GPG + ["--homedir", home, "--with-colons",
+                                      "--fixed-list-mode", "--with-sig-list", "--show-keys"],
+                               stdin=armored_or_paths)
+        else:
+            rc, out, err = gpg_list(["--show-keys"] + [str(p) for p in armored_or_paths], home)
+    return out, err
+
+
+def show_keys(armored_or_paths, source):
+    out, err = show_colons(armored_or_paths)
+    if has_keys(out):
+        ROWS.extend(gpg_rows(out, source))
+    else:
+        add("unknown", "auth", source, "unreadable key", "", last_line(err))
+
+
+def scan_gpg_local(public):
+    if not shutil.which("gpg"):
+        add("unknown", "auth", "gpg", "gpg not installed")
+        return
+    if not gpg_initialized():
+        print(f"gpg: no keyring in {gpg_home()}, skipped", file=sys.stderr)
+        return
+    for args, source in [(["--list-secret-keys"], "gpg secret key")] + \
+                        ([(["--list-keys"], "gpg public key")] if public else []):
+        rc, out, err = gpg_list(args)
+        if rc != 0 and not has_keys(out):
+            add("unknown", "auth", source, "keyring not listed", "", last_line(err) or f"gpg exit {rc}")
+        else:
+            ROWS.extend(gpg_rows(out, source))
+
+
+def scan_gpg_ids(ids):
+    for i in ids:
+        rc, out, err = gpg_list(["--list-keys", i])
+        if has_keys(out):
+            ROWS.extend(gpg_rows(out, "gpg key"))
+        else:
+            add("unknown", "auth", "gpg key", "not in keyring", i)
+
+
+def scan_card():
+    if not gpg_initialized():
+        add("unknown", "auth", "gpg card", "not checked", "", f"no GnuPG keyring in {gpg_home()}")
+        return
+    rc, out, err = run(GPG + ["--with-colons", "--card-status"])
+    if rc != 0:
+        add("unknown", "auth", "gpg card", "no card readable", "", last_line(err))
+        return
+    attrs, fprs = {}, []
+    for line in out.splitlines():
+        f = line.split(":")
+        if f[0] == "keyattr" and len(f) > 3:
+            attrs[int(f[1])] = (int(f[2] or 0), f[3])
+        elif f[0] == "fpr":
+            fprs = f[1:4]
+    for slot, purpose, role in ((1, "signature", "auth"), (2, "encryption", "conf"), (3, "authentication", "auth")):
+        fpr = fprs[slot - 1] if len(fprs) >= slot else ""
+        if slot not in attrs or not fpr.strip("0"):
+            continue                                # an empty slot still reports its default attribute
+        algo, val = attrs[slot]
+        fam = GPG_ALGO.get(algo, "unknown")
+        if fam in ("rsa", "elg"):
+            status, what = by_size(int(val or 0)), f"RSA-{val}"
+        else:
+            status, what = by_curve(val)
+        add(status, role, "gpg card", f"{purpose} slot: {what}", fpr[-16:])
+
+
+PGP_OIDS = {"2a8648ce3d030107": "nistp256", "2b81040022": "nistp384", "2b81040023": "nistp521",
+            "2b060104019755010501": "cv25519", "2b06010401da470f01": "ed25519",
+            "2b8104000a": "secp256k1", "2b2403030208010107": "brainpoolP256r1",
+            "2b240303020801010b": "brainpoolP384r1", "2b240303020801010d": "brainpoolP512r1",
+            "2b656e": "x25519", "2b6570": "ed25519", "2b656f": "x448", "2b6571": "ed448"}
+
+
+def pgp_key_packet(b64):
+    """(algo, bits, curve) from one base64 OpenPGP public key or subkey packet, or None."""
+    try:
+        b = base64.b64decode(b64)
+        tag = b[0]
+        if tag & 0x40:                                   # new packet format
+            o = b[1]
+            off = 2 if o < 192 else 3 if o < 224 else 6
+        else:                                            # old format: length type in the low bits
+            off = 1 + {0: 1, 1: 2, 2: 4}.get(tag & 3, 0)
+        ver = b[off]
+        off += 1 + 4 + (2 if ver in (2, 3) else 0)       # version, time, v2/v3: validity days
+        algo = b[off]
+        off += 1 + (4 if ver >= 5 else 0)                # algo, v5/v6: key material length
+        fam = GPG_ALGO.get(algo, "unknown")
+        if fam in ("rsa", "elg", "dsa"):
+            return algo, int.from_bytes(b[off:off + 2], "big"), ""
+        if fam in ("ecdh", "ecdsa", "eddsa"):
+            n = b[off]
+            oid = b[off + 1:off + 1 + n].hex()
+            return algo, 0, PGP_OIDS.get(oid, "oid " + oid)
+        return algo, 0, GPG_IMPLIED_CURVE.get(fam, "")
+    except (IndexError, ValueError):
+        return None
+
+
+def github_gpg_without_raw(k, src):
+    """GitHub keeps no armored copy of some old keys: read their key packets instead."""
+    parts = [(k, False)] + [(s, True) for s in k.get("subkeys") or []]
+    for key, is_sub in parts:
+        parsed = pgp_key_packet(key.get("public_key") or "")
+        if not parsed:
+            add("unknown", "auth", src, "GPG key, packet unreadable", key.get("key_id", ""))
+            continue
+        algo, bits, curve = parsed
+        fam = GPG_ALGO.get(algo, "unknown")
+        if fam in ("rsa", "elg"):
+            status, what = by_size(bits), f"{fam.upper()}-{bits}"
+        elif fam == "dsa":
+            status, what = "weak", f"DSA-{bits}"
+        elif fam == "pq":
+            status, what = "pq", f"post-quantum algo {algo}"
+        elif fam == "unknown":
+            status, what = "unknown", f"algo {algo}"
+        else:
+            status, name = by_curve(curve)
+            what = f"{fam.upper()} {name}"
+        enc = key.get("can_encrypt_comms") or key.get("can_encrypt_storage")
+        notes = ["can e" if enc else ""]
+        if k.get("expires_at"):
+            notes.append(f"expires {k['expires_at'][:10]}")
+        if k.get("revoked"):
+            notes.append("revoked")
+        ident = key.get("key_id", "") + (f" (sub of {k.get('key_id', '')})" if is_sub else "")
+        add(status, "conf" if enc else "auth", src, what, ident, ", ".join(n for n in notes if n))
+
+
+PKESK = re.compile(r":pubkey enc packet: version \d+, algo (\d+), keyid ([0-9A-F]+)")
+ENCRYPTED_NAME = re.compile(r"\.(gpg|pgp)(\.|$)")
+
+
+def recipients(path, home):
+    """[(algo, keyid)] of the public-key encrypted session key packets of one file.
+
+    Runs in the empty GnuPG home `home`: listing packets needs no key, and it keeps gpg away
+    from the user's keyring and agent."""
+    rc, out, err = run(GPG + ["--homedir", home, "--list-only", "--list-packets", str(path)], timeout=30)
+    return [(int(a), k) for a, k in PKESK.findall(out + err)]
+
+
+def encrypted_files(paths):
+    """The files named, and in directories every *.gpg* or *.pgp file outside .git."""
+    for p in map(Path, paths):
+        p = p.expanduser()
+        if p.is_dir():
+            for root, dirs, files in os.walk(p):
+                dirs[:] = sorted(d for d in dirs if d != ".git")
+                for name in sorted(files):
+                    if ENCRYPTED_NAME.search(name):
+                        yield Path(root) / name
+        else:
+            yield p
+
+
+def scan_encrypted(paths, source="encrypted file"):
+    """Rows per recipient key, with how many of the files are encrypted to it."""
+    files = list(encrypted_files(paths))
+    with tempfile.TemporaryDirectory() as home, ThreadPoolExecutor(max_workers=8) as pool:
+        os.chmod(home, 0o700)
+        found = list(pool.map(lambda f: recipients(f, home), files))
+    per_key, none = {}, []
+    for f, recips in zip(files, found):
+        if not recips:
+            none.append(f)
+        for algo, keyid in dict.fromkeys(recips):
+            per_key.setdefault((algo, keyid), []).append(f)
+    if len(files) > 1:
+        print(f"{source}: {len(files)} files, {len(per_key)} recipient keys", file=sys.stderr)
+    if none:
+        add("unknown", "conf", source, "no public-key recipient", f"{len(none)} file{'s' if len(none) > 1 else ''}",
+            f"symmetric, not encrypted or unreadable, e.g. {none[0]}")
+    for (algo, keyid), fs in sorted(per_key.items(), key=lambda kv: -len(kv[1])):
+        where = f"{fs[0]}" if len(fs) == 1 else f"{len(fs)} files, e.g. {fs[0]}"
+        if not keyid.strip("0"):
+            add("unknown", "conf", source, f"hidden recipient (algo {algo})", "", where)
+            continue
+        rc, out, err = gpg_list(["--list-keys", keyid])
+        rows = gpg_rows(out, source, only_ids=[keyid]) if has_keys(out) else []
+        for r in rows:
+            r["role"] = "conf"
+            r["note"] = ", ".join(n for n in (where, r["note"]) if n)
+        if rows:
+            ROWS.extend(rows)
+            continue
+        fam = GPG_ALGO.get(algo, "unknown")
+        status = {"x25519": "suspect", "x448": "stopgap", "pq": "pq"}.get(fam, "unknown")
+        add(status, "conf", source, f"{fam.upper()} (algo {algo})", keyid,
+            f"{where}; key not found, so size or curve unknown")
+
+
+# ------------------------------------------------------------------ SSH
+
+# A key is a type name followed by a base64 blob; the blob starts with the length of the
+# type name, so it starts with AAAA. ssh_key checks that the blob names the same type.
+SSH_KEY = re.compile(r"(?:^|\s)([A-Za-z][A-Za-z0-9@.\-]*)\s+(AAAA[A-Za-z0-9+/]{12,}={0,3})(?=\s|$)")
+SSH_CERT = re.compile(r"-cert-v0\d@openssh\.com$")
+
+
+def _string(b, off):
+    (n,) = struct.unpack(">I", b[off:off + 4])
+    return b[off + 4:off + 4 + n], off + 4 + n
+
+
+def ssh_classify(typ, bits=0):
+    """(status, what) for an SSH key type name, certificate suffix removed."""
+    t = typ.lower()
+    fido = " (FIDO)" if t.startswith("sk-") else ""
+    if any(m in t for m in PQ_MARKERS):
+        return "pq", typ
+    if t == "ssh-rsa":
+        return by_size(bits), f"RSA-{bits}"
+    if t == "ssh-dss":
+        return "weak", f"DSA-{bits}"
+    if "ed25519" in t:
+        return "suspect", "Ed25519" + fido
+    if "ed448" in t:
+        return "stopgap", "Ed448" + fido
+    m = re.search(r"nistp(\d+)", t)
+    if m:
+        return by_curve("nistp" + m.group(1))[0], f"ECDSA P-{m.group(1)}" + fido
+    return "unknown", typ
+
+
+def ssh_key(line):
+    """(type, status, what, comment, prefix, blob) for one key line, or None if there is no key."""
+    line = line.strip()
+    for m in SSH_KEY.finditer(line):
+        typ, blob = m.group(1), m.group(2)
+        try:
+            raw = base64.b64decode(blob + "=" * (-len(blob) % 4))
+            inner, off = _string(raw, 0)
+        except (ValueError, struct.error):
+            continue
+        if inner != typ.encode():
+            continue
+        comment = line[m.end():].strip()
+        prefix = line[:m.start(1)].strip()
+        base = SSH_CERT.sub("", typ)
+        bits = 0
+        try:
+            if base in ("ssh-rsa", "ssh-dss"):
+                if base != typ:
+                    _, off = _string(raw, off)        # certificate nonce
+                first, off = _string(raw, off)        # rsa: e, dss: p
+                second, off = _string(raw, off)       # rsa: n
+                bits = int.from_bytes(second if base == "ssh-rsa" else first, "big").bit_length()
+        except struct.error:
+            return typ, "unknown", f"{typ} (unparsable)", comment, prefix, blob
+        status, what = ssh_classify(base, bits)
+        if base != typ:
+            what += " certificate"
+        return typ, status, what, comment, prefix, blob
+    return None
+
+
+def ssh_lines(text, source, role="auth", note="", skip=(), options=False):
+    """options: the text is an authorized_keys file, where what precedes a key is its options
+    (elsewhere it is a host name, as in ssh-keyscan output)."""
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        k = ssh_key(line)
+        if k and k[5] not in skip:
+            typ, status, what, comment, prefix, blob = k
+            SSH_BLOBS.add(blob)
+            opts = " [has options]" if options and prefix else ""
+            add(status, role, source, what, comment[:60], (note + opts).strip())
+
+
+def summarise_known_hosts(path, source):
+    counts = {}
+    for line in path.read_text(errors="replace").splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        k = ssh_key(line)
+        if not k or k[4].startswith("@revoked"):
+            continue                                  # a revoked key is not one you trust
+        what = k[2] + (" CA" if k[4].startswith("@cert-authority") else "")
+        counts[(k[1], what)] = counts.get((k[1], what), 0) + 1
+    for (status, what), n in sorted(counts.items()):
+        add(status, "auth", source, what, f"{n} host key{'s' if n > 1 else ''}",
+            "servers you trust: their host key type")
+
+
+def keygen_l(path):
+    # ssh-keygen asks for the passphrase of an encrypted PEM key: on /dev/tty or through
+    # ssh-askpass. No terminal and SSH_ASKPASS_REQUIRE=never make it fail instead.
+    env = {**os.environ, "SSH_ASKPASS_REQUIRE": "never"}
+    rc, out, err = run(["ssh-keygen", "-l", "-f", str(path)], timeout=10, env=env, detach=True)
+    m = re.match(r"(\d+)\s+\S+\s+(.*)\s+\(([A-Za-z0-9-]+)\)\s*$", out.strip())
+    if rc != 0 or not m:
+        return None
+    bits, comment, typ = int(m.group(1)), m.group(2), m.group(3).upper()
+    if any(p in typ.lower() for p in PQ_MARKERS):
+        return "pq", typ, comment
+    if typ == "RSA":
+        return by_size(bits), f"RSA-{bits}", comment
+    if typ == "DSA":
+        return "weak", f"DSA-{bits}", comment
+    if typ.startswith("ED25519"):
+        return "suspect", "Ed25519" + (" (FIDO)" if typ.endswith("SK") else ""), comment
+    if typ.startswith("ECDSA"):
+        return by_curve(f"nistp{bits}")[0], f"ECDSA P-{bits}" + (" (FIDO)" if typ.endswith("SK") else ""), comment
+    return "unknown", typ, comment
+
+
+def scan_ssh_local(use_sudo):
+    d = Path.home() / ".ssh"
+    if d.is_dir():
+        for p in sorted(d.iterdir()):
+            if not p.is_file():
+                continue
+            try:
+                if p.name.endswith(".pub"):
+                    ssh_lines(p.read_text(errors="replace"), f"~/.ssh/{p.name}")
+                elif p.name in ("authorized_keys", "authorized_keys2"):
+                    ssh_lines(p.read_text(errors="replace"), f"~/.ssh/{p.name}", note="may log in here",
+                              options=True)
+                elif p.name.startswith("known_hosts"):
+                    summarise_known_hosts(p, f"~/.ssh/{p.name}")
+                elif not (d / (p.name + ".pub")).exists() and b"PRIVATE KEY" in p.read_bytes()[:64]:
+                    r = keygen_l(p)
+                    if r:
+                        add(r[0], "auth", f"~/.ssh/{p.name}", r[1], r[2][:60], "private key without .pub")
+                    else:
+                        add("unknown", "auth", f"~/.ssh/{p.name}", "private key", "",
+                            "type not readable without the passphrase")
+            except OSError as e:
+                add("unknown", "auth", f"~/.ssh/{p.name}", "not readable", "", str(e)[:60])
+    for p in sorted(Path("/etc/ssh").glob("ssh_host_*_key.pub")):
+        ssh_lines(p.read_text(errors="replace"), str(p), note="this machine's host key")
+    rc, out, err = run(["ssh-add", "-L"], timeout=10)
+    if rc == 0:                                       # 1: agent has no keys, 2: no agent
+        ssh_lines(out, "ssh-agent", note="only in the agent: a card, a forwarded agent or a deleted file",
+                  skip=set(SSH_BLOBS))
+    rc, out, err = run(["ssh", "-G", "localhost"], timeout=10)
+    m = re.search(r"^kexalgorithms (\S+)", out, re.M)
+    if m:
+        first = m.group(1).split(",")[0]
+        add(by_kex(first), "conf", "ssh client", f"offers {first} first", "",
+            "the key exchange this machine proposes to servers")
+    if use_sudo:
+        sshd = shutil.which("sshd") or "/usr/sbin/sshd"
+        rc, out, err = run(["sudo", "-n", sshd, "-T"], timeout=20)
+        m = re.search(r"^kexalgorithms (\S+)", out, re.M)
+        if m:
+            first = m.group(1).split(",")[0]
+            add(by_kex(first), "conf", "sshd (this machine)", f"prefers {first}", "", "server side")
+
+
+# ------------------------------------------------------------------ WireGuard
+
+# Runs as root, as `sh -c` with extra profile files as arguments. Prints, per peer of every
+# WireGuard profile: file, profile name, the start of the peer's public key, and
+# yes/no/elsewhere for a preshared key. The private key and the preshared key never leave
+# this script. netplan renders its tunnels into /run, not /etc.
+WG_PROFILES = r'''
+prog='
+function flush() {
+  if (inpeer) print FILENAME "\t" name "\t" substr(peer, 1, 12) "\t" (psk ? "yes" : (away ? "elsewhere" : "no"))
+  inpeer = 0; peer = ""; psk = 0; away = 0
+}
+{ sub(/\r$/, "") }                       # a profile saved with CRLF line ends
+FNR == 1 { name = FILENAME; sub(/.*\//, "", name); sub(/\.(conf|nmconnection|netdev)$/, "", name) }
+{ low = tolower($0) }
+low ~ /^[ \t]*\[/ { flush() }
+low ~ /^[ \t]*\[(peer|wireguardpeer)\][ \t]*(#.*)?$/ { inpeer = 1; next }
+/^\[wireguard-peer\./ { inpeer = 1; peer = $0; sub(/^\[wireguard-peer\./, "", peer); sub(/\][ \t]*$/, "", peer); next }
+/^id=/ { name = substr($0, 4) }
+!inpeer { next }
+{
+  line = $0; sub(/^[ \t]+/, "", line)
+  k = tolower(line); sub(/[ \t]*=.*/, "", k)
+  v = line; if (!sub(/^[^=]*=[ \t]*/, "", v)) v = ""
+  sub(/[ \t]*#.*/, "", v); sub(/[ \t\r]+$/, "", v)
+}
+# wg reads names case-insensitively and drops "# comments"; base64 never contains a #
+k == "publickey" { peer = v }
+# WireGuard reads a preshared key of 32 zero bytes as none
+(k == "presharedkey" || k == "preshared-key") && v != "" && v != "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" { psk = 1 }
+k == "presharedkeyfile" && v != "" { psk = 1 }
+k == "preshared-key-flags" && v ~ /^[123]$/ { away = 1 }
+END { flush() }
+'
+for f in "$@" /etc/wireguard/*.conf \
+    /etc/NetworkManager/system-connections/*.nmconnection /run/NetworkManager/system-connections/*.nmconnection \
+    /etc/systemd/network/*.netdev /run/systemd/network/*.netdev; do
+  [ -f "$f" ] && awk "$prog" "$f"
+done
+exit 0
+'''
+
+
+# Runs as root. `wg show all preshared-keys` prints the keys themselves, so yes/no is
+# decided here and only interface, the start of the peer's public key and yes/no come out.
+WG_ACTIVE = r'''
+out=$(wg show all preshared-keys) || exit 1
+printf '%s\n' "$out" | awk -F '\t' 'NF >= 3 { print $1 "\t" substr($2, 1, 12) "\t" ($3 == "(none)" ? "no" : "yes") }'
+'''
+
+
+def wg_row(source, has_psk, peer, note=""):
+    if has_psk == "elsewhere":
+        add("unknown", "conf", source, "X25519 handshake, preshared key not stored in the profile",
+            f"peer {peer}…", "agent-owned or asked for on connect")
+        return
+    hint = "" if has_psk else "a preshared key keeps recorded traffic safe if X25519 falls"
+    add("stopgap" if has_psk else "suspect", "conf", source,
+        "X25519 handshake" + (" + preshared key" if has_psk else ", no preshared key"),
+        f"peer {peer}…", "; ".join(n for n in (note, hint) if n))
+
+
+def nm_wireguard_profiles():
+    """{name: file} of NetworkManager's WireGuard profiles; the file may be in /etc or /run."""
+    rc, out, err = run(["nmcli", "-t", "-f", "NAME,TYPE,FILENAME", "connection", "show"], timeout=10)
+    profiles = {}
+    for line in out.splitlines():
+        f = re.split(r"(?<!\\):", line)                # nmcli -t escapes ':' in values as '\:'
+        if len(f) >= 3 and f[1] == "wireguard":
+            profiles[f[0].replace("\\:", ":")] = f[2].replace("\\:", ":")
+    return profiles
+
+
+def scan_wireguard(use_sudo):
+    if shutil.which("wg") and use_sudo:
+        rc, out, err = run(["sudo", "-n", "sh", "-c", WG_ACTIVE], timeout=20)
+        if rc == 0:
+            for line in out.splitlines():
+                f = line.split("\t")
+                if len(f) == 3:
+                    wg_row(f"wireguard {f[0]}", f[2] == "yes", f[1], "active")
+        else:
+            add("unknown", "conf", "wireguard", "active interfaces not checked", "",
+                "sudo -n wg failed: " + (last_line(err, 60) or str(rc)))
+    elif shutil.which("wg"):
+        add("unknown", "conf", "wireguard", "active interfaces not checked", "", "preshared keys need --sudo")
+    nm = nm_wireguard_profiles()
+    if use_sudo:
+        # the script goes in as an argument: sudo-rs runs commands on a pty by default
+        rc, out, err = run(["sudo", "-n", "sh", "-c", WG_PROFILES, "sh", *nm.values()], timeout=30)
+        if rc == 0:
+            read = set()
+            for line in dict.fromkeys(out.splitlines()):
+                f = line.split("\t")
+                if len(f) == 4:
+                    read.add(f[0])
+                    psk = {"yes": True, "no": False}.get(f[3], "elsewhere")
+                    origin = ("rendered by netplan, edit /etc/netplan" if "netplan-" in Path(f[0]).name
+                              else f"profile {f[0]}")
+                    wg_row(f"wireguard profile {f[1]}", psk, f[2], origin)
+            for name, path in nm.items():
+                if path not in read:
+                    add("unknown", "conf", "wireguard profile", "no peer read from the profile", name,
+                        path or "NetworkManager shows no file for it")
+        else:
+            add("unknown", "conf", "wireguard", "profiles not checked", "",
+                "sudo -n sh failed: " + (last_line(err, 60) or str(rc)))
+    else:
+        for name, path in nm.items():
+            add("unknown", "conf", "wireguard profile", "X25519 handshake, preshared key not checked",
+                name, "NetworkManager profile; preshared keys need --sudo")
+    if shutil.which("tailscale"):
+        rc, out, err = run(["tailscale", "status"], timeout=10)
+        add("suspect", "conf", "tailscale", "WireGuard X25519, no preshared key", "",
+            "running" if rc == 0 else "installed, not running")
+
+
+# ------------------------------------------------------------------ TLS and X.509
+
+PEM_CERT = re.compile(r"-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----", re.S)
+
+
+def x509_classify(text):
+    """(status, what) from `openssl x509 -noout -text` output."""
+    m = re.search(r"Public Key Algorithm: (\S+)", text)
+    algo = m.group(1) if m else ""
+    a = algo.lower()
+    bits = re.search(r"Public-Key: \((\d+) bit\)", text)
+    bits = int(bits.group(1)) if bits else 0
+    if any(p in a for p in PQ_MARKERS):
+        return "pq", algo
+    if a.startswith("rsa"):
+        return by_size(bits), f"RSA-{bits}"
+    if a.startswith("dsa"):
+        return "weak", f"DSA-{bits}"
+    if a == "id-ecpublickey":
+        oid = re.search(r"ASN1 OID: (\S+)", text)
+        status, name = by_curve(oid.group(1) if oid else "")
+        return status, f"ECDSA {name}"
+    if a in ("ed25519", "ed448", "x25519", "x448"):
+        status, name = by_curve(a)
+        return status, name
+    return "unknown", algo or "key not shown"
+
+
+def cert_rows(pems, source, labels):
+    """Rows for PEM certificates; labels[i] names the i-th one."""
+    for pem, label in zip(pems, labels):
+        rc, out, err = run(["openssl", "x509", "-noout", "-text"], stdin=pem, timeout=10)
+        if rc != 0:
+            add("unknown", "auth", source, "certificate not readable", label, last_line(err, 60))
+            continue
+        status, what = x509_classify(out)
+        ca = "CA:TRUE" in out
+        note = "CA key" if ca else "certificate key"
+        if ca and "P-256" in what:
+            note += "; browsers stop trusting public P-256 CA keys in 2027"
+        exp = re.search(r"Not After\s*:\s*(.+)", out)
+        if exp:
+            note += f"; expires {exp.group(1).strip()}"
+        add(status, "auth", source, what, label, note)
+
+
+def scan_cert_file(path, source=None):
+    p = Path(path).expanduser()
+    source = source or str(path)
+    try:
+        data = p.read_bytes()
+    except OSError as e:
+        add("unknown", "auth", source, "not readable", "", str(e)[:60])
+        return
+    pems = PEM_CERT.findall(data.decode("latin-1"))
+    if not pems:
+        rc, out, err = run(["openssl", "x509", "-inform", "DER", "-in", str(p), "-outform", "PEM"],
+                           timeout=10)
+        pems = PEM_CERT.findall(out) if rc == 0 else []
+    if not pems:
+        add("unknown", "auth", source, "no certificate found", "", "PEM or DER X.509 expected")
+        return
+    cert_rows(pems, source, ["cert" if len(pems) == 1 else f"cert {i + 1}" for i in range(len(pems))])
+
+
+def scan_syncthing():
+    for d in (Path.home() / ".local/state/syncthing", Path.home() / ".config/syncthing"):
+        for name, what in (("cert.pem", "device identity"), ("https-cert.pem", "web GUI")):
+            if (d / name).is_file():
+                before = len(ROWS)
+                scan_cert_file(d / name, f"syncthing {what}")
+                for r in ROWS[before:]:
+                    r["id"] = name
+        if (d / "cert.pem").is_file():
+            return
+
+
+def split_hostport(target):
+    m = re.match(r"^\[(.+)\](?::(\d+))?$", target)       # [v6] or [v6]:port
+    if m:
+        return m.group(1), m.group(2) or "443"
+    if target.count(":") == 1:
+        host, port = target.split(":")
+        return host, port
+    return target, "443"
+
+
+def scan_tls(target):
+    host, port = split_hostport(target)
+    try:
+        ipaddress.ip_address(host)
+        sni, connect = [], f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    except ValueError:
+        sni, connect = ["-servername", host], f"{host}:{port}"
+    src = f"tls {target}"
+    rc, out, err = run(["openssl", "s_client", "-connect", connect, *sni, "-showcerts"],
+                       stdin="", timeout=20)
+    text = out + "\n" + err
+    pems = PEM_CERT.findall(out)
+    if not pems:
+        add("unknown", "conf", src, "TLS handshake failed", "", last_line(err))
+        return
+    proto = re.search(r"^Protocol\s*:\s*(\S+)", text, re.M)
+    proto = proto.group(1) if proto else "TLS"
+    group = re.search(r"Negotiated TLS1\.3 group: (\S+)", text)
+    temp = re.search(r"(?:Peer|Server) Temp Key: ([^\n]+)", text)
+    if group:
+        name = group.group(1)
+        status = by_group(name)
+    elif temp:
+        parts = [s.strip() for s in temp.group(1).split(",")]
+        if parts[0] == "DH":
+            bits = re.match(r"(\d+)", parts[-1])
+            name, status = f"DH {parts[-1]}", by_size(int(bits.group(1)) if bits else 0)
+        elif parts[0] == "ECDH" and len(parts) > 1:
+            name, status = parts[1], by_group(parts[1])
+        else:
+            name, status = parts[0], by_group(parts[0])
+    else:
+        name, status = "key exchange not shown", "unknown"
+    add(status, "conf", src, f"negotiated {name}", proto,
+        "what recorded traffic to this server depends on")
+    cert_rows(pems, src, ["leaf"] + [f"chain {i}" for i in range(1, len(pems))])
+
+
+# ------------------------------------------------------------------ GitHub
+
+def gh_token():
+    for v in ("GITHUB_TOKEN", "GH_TOKEN"):
+        if os.environ.get(v):
+            return os.environ[v]
+    # the API below is github.com's: never a token gh holds for another host (GH_HOST)
+    rc, out, err = run(["gh", "auth", "token", "--hostname", "github.com"], timeout=10)
+    return out.strip() if rc == 0 else ""
+
+
+def http(url, token="", accept="application/vnd.github+json"):
+    headers = {"User-Agent": "keyscan", "Accept": accept}
+    if token and url.startswith("https://api.github.com/"):
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return r.read().decode("utf-8", "replace")
+
+
+def api_list(path, token):
+    out, page = [], 1
+    while True:
+        sep = "&" if "?" in path else "?"
+        batch = json.loads(http(f"https://api.github.com{path}{sep}per_page=100&page={page}", token))
+        out += batch
+        if len(batch) < 100:
+            return out
+        page += 1
+
+
+def scan_github_user(user, token):
+    src = f"github {user}"
+    try:
+        before = len(ROWS)
+        ssh_lines(http(f"https://github.com/{user}.keys", accept="text/plain"), src, note="SSH login key")
+        n_login = len(ROWS) - before
+        signing = api_list(f"/users/{user}/ssh_signing_keys", token)
+        for k in signing:
+            ssh_lines(k.get("key", ""), src, note="SSH signing key")
+        gpgkeys = api_list(f"/users/{user}/gpg_keys", token)
+        for k in gpgkeys:
+            if k.get("raw_key"):
+                show_keys(k["raw_key"], src)
+            else:
+                github_gpg_without_raw(k, src)
+        print(f"{src}: {n_login} SSH login, {len(signing)} SSH signing, {len(gpgkeys)} GPG keys",
+              file=sys.stderr)
+    except urllib.error.HTTPError as e:
+        hint = " (rate limit: set GITHUB_TOKEN or log in with gh)" if e.code in (403, 429) else ""
+        add("unknown", "auth", src, f"GitHub HTTP {e.code}{hint}")
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        add("unknown", "auth", src, "GitHub not reachable", "", str(e)[:60])
+
+
+def scan_github(users, orgs, repos):
+    if not (users or orgs or repos):
+        return
+    token = gh_token()
+    for org in orgs:
+        try:
+            users = list(users) + [m["login"] for m in api_list(f"/orgs/{org}/members", token)]
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            add("unknown", "auth", f"github org {org}", "members not readable", "", str(e)[:60])
+    for u in dict.fromkeys(users):
+        scan_github_user(u, token)
+    for repo in repos:
+        try:
+            for k in api_list(f"/repos/{repo}/keys", token):
+                ssh_lines(k.get("key", ""), f"github {repo}",
+                          note=f"deploy key {k.get('title', '')}" + ("" if k.get("read_only") else ", can push"))
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            add("unknown", "auth", f"github {repo}", "deploy keys not readable (needs admin)", "", str(e)[:60])
+
+
+# ------------------------------------------------------------------ remote hosts
+
+# What the remote side prints is framed: lines from a file or command start with "|", lines
+# that start with "@@" are markers, anything else (a login banner, say) is ignored. A file can
+# therefore never pass for a marker. The echo after each file ends a last line that has no
+# newline, which would otherwise swallow the next marker.
+REMOTE = r'''
+to=""; command -v timeout >/dev/null 2>&1 && to="timeout 10"
+for f in "$HOME/.ssh/authorized_keys" "$HOME/.ssh/authorized_keys2"; do
+  [ -e "$f" ] || [ -L "$f" ] || continue
+  echo "@@ak $f"
+  if [ -f "$f" ]; then $to sed 's/^/|/' "$f" 2>/dev/null || echo "@@unreadable $f"; else echo "@@notfile $f"; fi
+  echo
+done
+echo "@@hostkeys"
+for f in /etc/ssh/ssh_host_*_key.pub; do [ -f "$f" ] && { $to sed 's/^/|/' "$f"; echo; }; done
+'''
+# Runs as root on the remote host, so the globs see into other users' 0700 ~/.ssh (as the
+# login user they would silently match nothing). The files in a home are read as the owner of
+# that home, not as root: a symlink planted there then reads only what that user could read
+# anyway. Root only checks that something is there. Only regular files are read (a FIFO would
+# block), each with a time limit where timeout(1) exists. runuser where there is one, else
+# sudo -u (root needs no password for it). Whatever is there but not read is reported.
+REMOTE_ROOT = r'''
+to=""; command -v timeout >/dev/null 2>&1 && to="timeout 10"
+as_user() { u=$1; shift
+  if command -v runuser >/dev/null 2>&1; then runuser -u "$u" -- "$@"; else sudo -n -u "$u" -- "$@"; fi
+}
+for f in /root/.ssh/authorized_keys /root/.ssh/authorized_keys2; do
+  [ -e "$f" ] || [ -L "$f" ] || continue
+  echo "@@ak $f"
+  if [ -f "$f" ]; then $to sed 's/^/|/' "$f" 2>/dev/null || echo "@@unreadable $f"; else echo "@@notfile $f"; fi
+  echo
+done
+for d in /home/* /usr/home/*; do
+  [ -d "$d" ] || continue
+  u=$(stat -c %U "$d" 2>/dev/null || stat -f %Su "$d" 2>/dev/null) && [ -n "$u" ] || continue
+  for f in "$d/.ssh/authorized_keys" "$d/.ssh/authorized_keys2"; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    echo "@@ak $f"
+    if as_user "$u" test -f "$f" 2>/dev/null; then
+      as_user "$u" $to sed 's/^/|/' "$f" 2>/dev/null || echo "@@unreadable $f"
+    else
+      echo "@@notfile $f"
+    fi
+    echo
+  done
+done
+true
+'''
+REMOTE_SUDO = r'''
+echo "@@sshd"
+for s in /usr/sbin/sshd /usr/local/sbin/sshd sshd; do
+  out=$(sudo -n "$s" -T 2>/dev/null) && { printf '%s\n' "$out" | sed 's/^/|/'; break; }
+done
+'''
+REMOTE_SUDO = ("\nsudo -n sh -c " + shlex.quote(REMOTE_ROOT) + ' 2>/dev/null || echo "@@nosudo"\n'
+               + REMOTE_SUDO)
+REMOTE_DONE = 'echo "@@done"\n'     # last line of every script: without it the scan did not finish
+
+
+SSHD_OTHER_LOGINS = {"authorizedkeyscommand": "AuthorizedKeysCommand",
+                     "trustedusercakeys": "TrustedUserCAKeys"}
+
+
+def parse_remote(host, out, err):
+    section, path, seen = None, "", set()
+    sshd = []
+    for line in out.split("\n"):                       # not splitlines(): a lone \r is no line end
+        if line.startswith("@@ak "):
+            path = line[5:]
+            section = None if path in seen else "ak"     # your own file comes once from $HOME
+            seen.add(path)
+            continue
+        if line.startswith("@@unreadable "):
+            add("unknown", "auth", f"{host}:{line[13:]}", "not readable", "",
+                "there, but its owner's read failed: keys there not checked")
+            continue
+        if line.startswith("@@notfile "):
+            add("unknown", "auth", f"{host}:{line[10:]}", "not a regular file", "",
+                "a FIFO, device or dangling link, or not reachable by its owner: not read")
+            continue
+        if line.startswith("@@"):
+            section = line[2:].strip()
+            if section == "nosudo":
+                add("unknown", "auth", f"{host} sudo", "other users' authorized_keys not read", "", "sudo -n failed")
+            continue
+        if not line.startswith("|"):
+            continue                                     # not ours: a banner or other noise
+        line = line[1:]
+        if section == "ak":
+            ssh_lines(line, f"{host}:{path}", note="may log in", options=True)
+        elif section == "hostkeys":
+            ssh_lines(line, f"{host} host key")
+        elif section == "sshd":
+            sshd.append(line)
+    # With ProxyJump the jump hosts' ssh writes its debug lines here too. The destination's
+    # handshake can only start once the jumps are connected, so it is the last one.
+    kex = re.findall(r"debug1: kex: algorithm: (\S+)", err)
+    for i, k in enumerate(kex[:-1], 1):
+        add(by_kex(k), "conf", f"{host} jump {i}", f"negotiated {k}", "", "a jump host on the way")
+    if kex:
+        add(by_kex(kex[-1]), "conf", f"{host} session", f"negotiated {kex[-1]}", "",
+            "between this client and that server")
+    else:
+        add("unknown", "conf", f"{host} session", "key exchange not seen", "",
+            "ssh -v printed no kex line")
+    for line in sshd:
+        k, _, v = line.partition(" ")
+        if k == "kexalgorithms":
+            add(by_kex(v.split(",")[0]), "conf", f"{host} sshd", f"prefers {v.split(',')[0]}")
+        elif k == "authorizedkeysfile":
+            # only files outside the two this scan reads; a subset of them is fine
+            other = [f for f in v.split() if re.sub(r"^%h/", "", f) not in
+                     (".ssh/authorized_keys", ".ssh/authorized_keys2")]
+            if other:
+                add("unknown", "auth", f"{host} sshd", f"AuthorizedKeysFile {' '.join(other)}", "",
+                    "keys there are not read")
+        elif k in SSHD_OTHER_LOGINS and v != "none":
+            add("unknown", "auth", f"{host} sshd", f"{SSHD_OTHER_LOGINS[k]} {v}", "",
+                "keys that log in through it are not read")
+
+
+# ssh keeps the first value it reads for an option, so these win over the user's and the
+# system's config included below: no change to known_hosts (CheckHostIP would add the
+# address), no shared connection, nothing forwarded (a forwarding can unlink a socket with
+# StreamLocalBindUnlink) and no credentials either (agent, X11, GSSAPI), no LocalCommand, no
+# key added to the agent, and the script on stdin really runs (StdinNull, SessionType,
+# RemoteCommand and ForkAfterAuthentication could each skip it). Passed with -F, which ssh also hands to every ProxyJump
+# hop, unlike -o options.
+SSH_READONLY_CONFIG = """\
+Host *
+  BatchMode yes
+  ConnectTimeout 10
+  StrictHostKeyChecking yes
+  UpdateHostKeys no
+  ControlMaster no
+  ControlPath none
+  CheckHostIP no
+  ClearAllForwardings yes
+  ForwardAgent no
+  ForwardX11 no
+  GSSAPIDelegateCredentials no
+  PermitLocalCommand no
+  Tunnel no
+  AddKeysToAgent no
+  RequestTTY no
+  StdinNull no
+  SessionType default
+  RemoteCommand none
+  ForkAfterAuthentication no
+  EscapeChar none
+Include ~/.ssh/config
+Include /etc/ssh/ssh_config
+"""
+
+
+def scan_host(host, use_sudo):
+    script = REMOTE + (REMOTE_SUDO if use_sudo else "") + REMOTE_DONE
+    # Read-only towards known_hosts: an unknown or changed host key fails the login instead of
+    # being accepted or updated. No shared connection: only a fresh handshake shows its kex.
+    with tempfile.TemporaryDirectory() as d:
+        cfg = Path(d) / "ssh_config"
+        cfg.write_text(SSH_READONLY_CONFIG)
+        cfg.chmod(0o600)
+        rc, out, err = run(["ssh", "-v", "-F", str(cfg), host, "sh", "-s"], stdin=script, timeout=60)
+    lines = out.split("\n")
+    if "@@hostkeys" in lines or "@@done" in lines:
+        parse_remote(host, out, err)
+        if "@@done" not in lines:
+            add("unknown", "auth", host, "scan did not finish", "",
+                f"the remote script stopped early (exit {rc}): later checks are missing")
+        return
+    if rc == 0:
+        add("unknown", "auth", host, "scan did not run", "",
+            "logged in, but the remote shell printed nothing of the script")
+        return
+    reason = [l for l in err.splitlines() if not l.startswith("debug")][-1:] or [f"exit {rc}"]
+    add("unknown", "auth", host, "login failed", "", reason[0][:70])
+    rc2, g, _ = run(["ssh", "-G", host], timeout=10)
+    name = re.search(r"^hostname (\S+)", g, re.M)
+    port = re.search(r"^port (\d+)", g, re.M)
+    rc3, keys, _ = run(["ssh-keyscan", "-T", "5", "-p", port.group(1) if port else "22",
+                        name.group(1) if name else host.split("@")[-1]], timeout=30)
+    ssh_lines(keys, f"{host} host key", note="from ssh-keyscan")
+
+
+# ------------------------------------------------------------------ output
+
+def output(fmt, problems):
+    rows = sorted(ROWS, key=lambda r: (ORDER.index(r["status"]), r["role"] != "conf", r["source"]))
+    if problems:
+        rows = [r for r in rows if r["status"] in ("suspect", "weak", "unknown", "low")]
+    cols = ["status", "role", "source", "what", "id", "note"]
+    if fmt == "json":
+        print(json.dumps(rows, indent=2))
+    elif fmt == "markdown":
+        print("| " + " | ".join(c.capitalize() for c in cols) + " |")
+        print("|" + "---|" * len(cols))
+        for r in rows:
+            print("| " + " | ".join(str(r[c]).replace("|", "\\|") for c in cols) + " |")
+    else:
+        w = {c: min(48, max([len(c)] + [len(str(r[c])) for r in rows])) for c in cols[:-1]}
+        print("  ".join(c.upper().ljust(w[c]) for c in cols[:-1]) + "  NOTE")
+        for r in rows:
+            print("  ".join(str(r[c])[:w[c]].ljust(w[c]) for c in cols[:-1]) + "  " + r["note"])
+    counts = {s: sum(1 for r in ROWS if r["status"] == s) for s in ORDER}
+    sys.stdout.flush()
+    print("\n" + ", ".join(f"{n} {s}" for s, n in counts.items() if n) if ROWS else "nothing found",
+          file=sys.stderr)
+    return 1 if counts["suspect"] or counts["weak"] else 0
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="keyscan", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--no-local", action="store_true", help="skip this machine's keyring, ~/.ssh and WireGuard")
+    ap.add_argument("--sudo", action="store_true", help="also run root-only checks with sudo -n")
+    ap.add_argument("--gpg-public", action="store_true", help="include every public key in the keyring")
+    ap.add_argument("--gpg-key", action="append", default=[], metavar="ID")
+    ap.add_argument("--gpg-encrypted", action="append", default=[], metavar="FILE|DIR")
+    ap.add_argument("--card", action="store_true", help="OpenPGP smartcard slots")
+    ap.add_argument("--github", action="append", default=[], metavar="USER")
+    ap.add_argument("--github-org", action="append", default=[], metavar="ORG")
+    ap.add_argument("--github-repo", action="append", default=[], metavar="OWNER/REPO")
+    ap.add_argument("--host", action="append", default=[], metavar="[USER@]HOST")
+    ap.add_argument("--tls", action="append", default=[], metavar="HOST[:PORT]")
+    ap.add_argument("--cert", action="append", default=[], metavar="FILE")
+    ap.add_argument("--problems", action="store_true", help="only rows that need attention")
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("--json", action="store_const", dest="fmt", const="json")
+    g.add_argument("--markdown", action="store_const", dest="fmt", const="markdown")
+    a = ap.parse_args(argv)
+    if not a.no_local:
+        scan_gpg_local(a.gpg_public)
+        scan_ssh_local(a.sudo)
+        scan_wireguard(a.sudo)
+        scan_syncthing()
+    if a.gpg_key:
+        scan_gpg_ids(a.gpg_key)
+    if a.card:
+        scan_card()
+    if a.gpg_encrypted:
+        scan_encrypted(a.gpg_encrypted)
+    scan_github(a.github, a.github_org, a.github_repo)
+    for h in a.host:
+        scan_host(h, a.sudo)
+    for t in a.tls:
+        scan_tls(t)
+    for c in a.cert:
+        scan_cert_file(c)
+    return output(a.fmt or "table", a.problems)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
