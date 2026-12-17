@@ -1,0 +1,463 @@
+#!/usr/bin/env bash
+# Tests for gh-draft's freezes, publication locks and 'publish', together with
+# the global pre-push hook that enforces the locks.
+#
+#   tests/test-gh-draft-lock [HOOKS_DIR]
+#
+# HOOKS_DIR holds the pre-push and commit-msg hooks under test (default: the
+# installed ~/.config/git/hooks). Everything runs in a throwaway HOME with its
+# own global git config, SSH-signed commits, local bare remotes and a fake gh
+# on PATH: nothing here talks to GitHub or reads the real lock store.
+set -uo pipefail
+
+here=$(cd "$(dirname "$0")/.." && pwd)
+GH_DRAFT="$here/gh-draft"
+HOOKS=$(cd "${1:-$HOME/.config/git/hooks}" && pwd)
+[[ -x "$HOOKS/pre-push" && -x "$HOOKS/commit-msg" ]] || { echo "no hooks in $HOOKS" >&2; exit 2; }
+
+T=$(mktemp -d "${TMPDIR:-/tmp}/gh-draft-lock-test.XXXXXX")
+trap 'rm -rf "$T"' EXIT
+export HOME="$T/home"
+mkdir -p "$HOME/Git/xai/scripts/main" "$T/bin" "$T/gh"
+ln -s "$GH_DRAFT" "$HOME/Git/xai/scripts/main/gh-draft"
+unset GH_DRAFT_PUBLISH_AUTH GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GH_TOKEN GITHUB_TOKEN
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$T/gitconfig" GH_FAKE="$T/gh"
+export PATH="$T/bin:$HOME/Git/xai/scripts/main:/usr/local/bin:/usr/bin:/bin"
+STATE="$HOME/.local/state/gh-draft"
+
+ssh-keygen -q -t ed25519 -N '' -C test -f "$T/key"
+echo "test@example.invalid $(cat "$T/key.pub")" > "$T/allowed"
+cat > "$GIT_CONFIG_GLOBAL" << EOF
+[user]
+	name = Test
+	email = test@example.invalid
+	signingkey = $T/key
+[gpg]
+	format = ssh
+[gpg "ssh"]
+	allowedSignersFile = $T/allowed
+[commit]
+	gpgsign = true
+[tag]
+	gpgsign = false
+[init]
+	defaultBranch = main
+[core]
+	hooksPath = $HOOKS
+[advice]
+	detachedHead = false
+[url "$T/remote.git"]
+	insteadOf = git@github.com:acme/widget.git
+[url "$T/other.git"]
+	insteadOf = git@github.com:acme/other.git
+EOF
+
+# A fake gh: enough of 'repo view', 'pr list', 'pr create' and 'api user' for
+# gh-draft. PRs live in $GH_FAKE/prs as "number<TAB>url<TAB>head oid<TAB>head".
+cat > "$T/bin/gh" << 'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$GH_FAKE/calls"
+touch "$GH_FAKE/prs"
+case "$1 $2" in
+    "repo view")
+        if [[ "$*" == *defaultBranchRef* ]]; then echo main; else echo acme/widget; fi ;;
+    "api user") echo test ;;
+    "pr list")
+        head=""; while [[ $# -gt 0 ]]; do [[ "$1" == --head ]] && head="$2"; shift; done
+        awk -F '\t' -v h="$head" '$4 == h { print $1 "\t" $2 "\t" $3 }' "$GH_FAKE/prs" ;;
+    "pr create")
+        [[ -e "$GH_FAKE/fail-create" ]] && { echo "fake gh: create failed" >&2; exit 1; }
+        head=""; while [[ $# -gt 0 ]]; do [[ "$1" == --head ]] && head="$2"; shift; done
+        if [[ -z "$head" ]]; then head=$(git symbolic-ref --short HEAD); fi
+        oid=$(git --git-dir="$GH_FAKE/../remote.git" rev-parse -q --verify "refs/heads/${head#*:}") ||
+            { echo "fake gh: head not pushed" >&2; exit 1; }
+        n=$(( $(wc -l < "$GH_FAKE/prs") + 1 ))
+        printf '%s\thttps://github.com/acme/widget/pull/%s\t%s\t%s\n' "$n" "$n" "$oid" "${head#*:}" >> "$GH_FAKE/prs"
+        [[ -e "$GH_FAKE/fail-after-create" ]] && { echo "fake gh: timeout" >&2; exit 1; }
+        echo "https://github.com/acme/widget/pull/$n" ;;
+    *) echo "fake gh: unsupported: $*" >&2; exit 1 ;;
+esac
+EOF
+chmod +x "$T/bin/gh"
+
+# Runs a command on a fresh pseudo-terminal: answers the publish prompt with
+# ANSWER, and types Ctrl-C once INTERRUPT (if not empty) shows up in the output.
+cat > "$T/tty-run" << 'EOF'
+import os, pty, select, sys, time
+answer, interrupt, command = sys.argv[1], sys.argv[2].encode(), sys.argv[3:]
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp(command[0], command)
+seen, answered, deadline = b"", False, time.time() + 90
+while time.time() < deadline:
+    if select.select([fd], [], [], 0.2)[0]:
+        try:
+            data = os.read(fd, 4096)
+        except OSError:
+            break
+        if not data:
+            break
+        seen += data
+        sys.stdout.buffer.write(data)
+        sys.stdout.flush()
+    if not answered and b"to confirm:" in seen:
+        os.write(fd, answer.encode() + b"\n")
+        answered = True
+    if interrupt and interrupt in seen:
+        os.write(fd, b"\x03")
+        interrupt = b""
+else:
+    os.kill(pid, 9)
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+EOF
+tty_run() { python3 "$T/tty-run" "$@"; }
+
+# The embedded Python, for the steps 'gh-draft publish' runs internally.
+lock_py() {
+    python3 -I -c "$(sed -n "/^IFS= read -r -d '' GH_DRAFT_LOCK_PY <<'PY_LOCK'/,/^PY_LOCK\$/p" "$GH_DRAFT" | sed '1d;$d')" "$@"
+}
+
+PASS=0 FAIL=0
+OUT="$T/out"
+ok()    { echo "ok   $1"; PASS=$((PASS + 1)); }
+bad()   { echo "FAIL $1"; sed 's/^/     | /' "$OUT" | tail -n 15; FAIL=$((FAIL + 1)); }
+# expect_ok NAME CMD...: CMD succeeds. expect_fail NAME CMD...: CMD fails.
+expect_ok()   { local n="$1"; shift; if "$@" > "$OUT" 2>&1; then ok "$n"; else bad "$n"; fi; }
+expect_fail() { local n="$1"; shift; if "$@" > "$OUT" 2>&1; then bad "$n (succeeded)"; else ok "$n"; fi; }
+# expect_out NAME PATTERN: the last command's output matches PATTERN.
+expect_out()  { if grep -qE -- "$2" "$OUT"; then ok "$1"; else bad "$1 (no /$2/)"; fi; }
+check()       { local n="$1"; shift; if "$@" > "$OUT" 2>&1; then ok "$n"; else bad "$n"; fi; }
+remote_has()  { git --git-dir="$T/remote.git" rev-parse -q --verify "$1" > /dev/null; }
+sha_of()      { sha256sum "$1" | cut -d' ' -f1; }
+
+# --- fixture: a bare repository with worktrees, like the real layout ----------
+git init -q --bare "$T/remote.git"
+git init -q --bare "$T/other.git"
+git init -q "$T/seed"
+(
+    cd "$T/seed"
+    printf '.prs/\nbuild/\n' > .gitignore
+    echo one > file.txt
+    git add . && git commit -q -m "initial"
+    git push -q "$T/remote.git" main
+)
+mkdir "$T/proj"
+git clone -q --bare "$T/remote.git" "$T/proj/.bare"
+echo "gitdir: ./.bare" > "$T/proj/.git"
+git -C "$T/proj" config remote.origin.url git@github.com:acme/widget.git
+git -C "$T/proj" config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
+git -C "$T/proj" fetch -q origin
+git -C "$T/proj" worktree add -q "$T/proj/main" main
+
+# new_frozen NAME: worktree fix/NAME with one signed commit and a PR draft.
+new_frozen() {
+    local w="$T/proj/fix/$1"
+    git -C "$T/proj" worktree add -q --no-track -b "fix/$1" "$w" origin/main
+    (
+        cd "$w"
+        echo "$1" > "$1.txt"
+        git add "$1.txt" && git commit -q -m "fix: $1"
+        mkdir .prs
+        printf -- '---\ntitle: "fix: %s"\ndraft: true\n---\nNeutral description of %s.\n' "$1" "$1" > ".prs/$1.md"
+    )
+}
+
+new_frozen neutral
+W="$T/proj/fix/neutral"
+M="$T/proj/main"
+
+echo "# before any freeze"
+mv "$HOME/Git/xai/scripts/main/gh-draft" "$T/gh-draft.away"
+( cd "$M" && echo two >> file.txt && git commit -qam "main: two" )
+expect_ok "no locks and no gh-draft: an ordinary push goes through" \
+    env PATH="$T/bin:/usr/bin:/bin" git -C "$M" push -q origin main
+mv "$T/gh-draft.away" "$HOME/Git/xai/scripts/main/gh-draft"
+git -C "$T/proj" fetch -q origin
+
+echo "# freeze and verify"
+expect_ok "freeze writes a baseline and a lock" bash -c "cd '$W' && gh-draft freeze .prs/neutral.md"
+expect_out "freeze reports the active guard" "Pre-push guard: active"
+BASELINE=$(ls "$STATE"/freezes/*.json)
+BASELINE_SHA=$(sha_of "$BASELINE")
+check "the lock and the baseline are private files" bash -c \
+    "[[ \$(stat -c %a '$BASELINE') == 600 && \$(stat -c %a $STATE/locks/*.json) == 600 && \$(stat -c %a $STATE/locks) == 700 ]]"
+expect_ok "verify passes" bash -c "cd '$W' && gh-draft verify .prs/neutral.md"
+expect_out "verify reports the lock" "Publication lock: active"
+expect_out "verify reports the guard" "Pre-push guard: active"
+git -C "$T/proj" worktree add -q -f "$T/proj/dup" fix/neutral
+mkdir "$T/proj/dup/.prs" && cp "$W/.prs/neutral.md" "$T/proj/dup/.prs/"
+expect_fail "a second freeze of the same branch from another worktree is refused" \
+    bash -c "cd '$T/proj/dup' && gh-draft freeze .prs/neutral.md"
+expect_out "naming the existing lock" "already has an active publication lock"
+check "and writes no second baseline" test "$(ls "$STATE"/freezes/*.json | wc -l)" -eq 1
+git -C "$T/proj" worktree remove --force "$T/proj/dup"
+
+echo "# pushes the hook refuses"
+expect_fail "push of the frozen branch" git -C "$W" push origin fix/neutral
+expect_out "the refusal names the ref and the lock, nothing else" "refusing refs/heads/fix/neutral: it would publish .* lock \\([0-9a-f]{12}\\)"
+check "the refusal does not mention the worktree or the draft" bash -c "! grep -qE 'neutral\\.md|$T/proj/fix' '$OUT'"
+expect_fail "push from a sibling worktree" git -C "$M" push origin fix/neutral
+expect_fail "push under another remote branch name" git -C "$M" push origin fix/neutral:refs/heads/innocent
+expect_fail "push of the raw commit" git -C "$M" push origin "$(git -C "$W" rev-parse HEAD):refs/heads/innocent"
+expect_fail "push to another remote" bash -c "git -C '$M' remote add other git@github.com:acme/other.git; git -C '$M' push other fix/neutral:refs/heads/x"
+git -C "$T/proj" worktree add -q --no-track -b descendant "$T/proj/descendant" fix/neutral
+( cd "$T/proj/descendant" && echo more >> neutral.txt && git commit -qam "more" )
+expect_fail "push of a descendant branch" git -C "$T/proj/descendant" push origin descendant
+git -C "$M" tag -a -m t ann-tag fix/neutral
+git -C "$M" tag light-tag fix/neutral
+expect_fail "push of an annotated tag on the frozen commit" git -C "$M" push origin ann-tag
+expect_fail "push of a lightweight tag on the frozen commit" git -C "$M" push origin light-tag
+expect_fail "push --tags" git -C "$M" push origin --tags
+expect_fail "push --all" git -C "$M" push origin --all
+expect_fail "push --mirror to a local repository" bash -c "git init -q --bare '$T/mirror.git' && git -C '$M' push --mirror '$T/mirror.git'"
+( cd "$M" && echo three >> file.txt && git commit -qam "main: three" )
+MAIN_BEFORE=$(git --git-dir="$T/remote.git" rev-parse main)
+expect_fail "several ref updates, one of them locked" git -C "$M" push origin main fix/neutral
+check "a refused push updates no ref" test "$(git --git-dir="$T/remote.git" rev-parse main)" == "$MAIN_BEFORE"
+git -C "$T/proj" worktree add -q --no-track -b unrelated "$T/proj/unrelated" origin/main
+( cd "$T/proj/unrelated" && echo u > u.txt && git add u.txt && git commit -qm "unrelated" )
+expect_fail "another commit pushed to the frozen branch name" git -C "$T/proj/unrelated" push origin unrelated:refs/heads/fix/neutral
+git -C "$M" tag tree-tag "main^{tree}"
+expect_fail "a non-commit object in a locked repository" git -C "$M" push origin tree-tag
+expect_fail "--dry-run is checked too" git -C "$W" push --dry-run origin fix/neutral
+expect_fail "a made-up authorization token" env GH_DRAFT_PUBLISH_AUTH=0123 git -C "$W" push origin fix/neutral
+
+echo "# pushes the hook lets through"
+expect_ok "push of main" git -C "$M" push -q origin main
+expect_ok "push of an unrelated branch" git -C "$T/proj/unrelated" push -q origin unrelated
+expect_ok "deleting a remote branch" git -C "$M" push -q origin :unrelated
+git init -q "$T/elsewhere"
+( cd "$T/elsewhere" && echo x > x && git add x && git commit -qm x && git remote add origin "$T/other.git" )
+expect_ok "a push in an unrelated repository" git -C "$T/elsewhere" push -q origin main
+
+echo "# the existing hooks still work"
+( cd "$M" && echo four >> file.txt && git commit -q --no-verify -am "$(printf 'trailer\n\nCo-Authored-By: Claude <noreply@anthropic.com>')" )
+expect_fail "an AI attribution trailer is still refused" git -C "$M" push origin main
+expect_out "by the trailer check" "AI attribution trailer"
+expect_fail "commit-msg still refuses the trailer" bash -c \
+    "cd '$M' && git commit --allow-empty -m \"\$(printf 'x\n\nCo-Authored-By: Claude <noreply@anthropic.com>')\""
+git -C "$M" reset -q --hard HEAD~1
+cat > "$T/proj/.bare/hooks/pre-push" << EOF
+#!/bin/sh
+echo "\$1 \$2" > "$T/local-hook.args"
+cat > "$T/local-hook.stdin"
+exit "\$(cat '$T/local-hook.exit' 2>/dev/null || echo 0)"
+EOF
+chmod +x "$T/proj/.bare/hooks/pre-push"
+( cd "$M" && echo five >> file.txt && git commit -qam "main: five" )
+expect_ok "the repository's own pre-push runs" git -C "$M" push -q origin main
+check "and gets the remote, the URL and the ref updates on stdin" bash -c \
+    "grep -q '^origin $T/remote.git\$' '$T/local-hook.args' && grep -q ' refs/heads/main ' '$T/local-hook.stdin'"
+echo 1 > "$T/local-hook.exit"
+( cd "$M" && echo six >> file.txt && git commit -qam "main: six" )
+expect_fail "and can still refuse a push" git -C "$M" push -q origin main
+rm "$T/proj/.bare/hooks/pre-push" "$T/local-hook.exit"
+git -C "$M" push -q origin main
+git -C "$T/proj" fetch -q origin
+
+echo "# failing closed"
+printf 'not json' > "$STATE/locks/broken.json"; chmod 600 "$STATE/locks/broken.json"
+expect_fail "an unreadable lock record refuses pushes everywhere" git -C "$T/elsewhere" push -q origin main:refs/heads/b1
+expect_out "and says why" "lock check failed"
+rm "$STATE/locks/broken.json"
+chmod 644 "$STATE"/locks/*.json
+expect_fail "a lock record with loose permissions refuses pushes" git -C "$T/elsewhere" push -q origin main:refs/heads/b2
+chmod 600 "$STATE"/locks/*.json
+mv "$HOME/Git/xai/scripts/main/gh-draft" "$T/gh-draft.away"
+expect_fail "locks present but gh-draft missing refuses pushes" \
+    env PATH="$T/bin:/usr/bin:/bin" git -C "$T/elsewhere" push -q origin main:refs/heads/b3
+mv "$T/gh-draft.away" "$HOME/Git/xai/scripts/main/gh-draft"
+printf 'garbage\n' | "$HOOKS/pre-push" origin x > "$OUT" 2>&1 && bad "malformed hook input is refused" || ok "malformed hook input is refused"
+
+echo "# ordinary gh-draft refuses frozen drafts"
+expect_fail "the frozen draft" bash -c "cd '$W' && gh-draft -n .prs/neutral.md"
+expect_out "pointing at gh-draft publish" "gh-draft publish"
+mkdir -p "$M/.prs" && cp "$W/.prs/neutral.md" "$M/.prs/copy.md"
+expect_fail "a copy of the frozen draft elsewhere" bash -c "cd '$M' && gh-draft -n .prs/copy.md"
+rm "$M/.prs/copy.md"
+check "and asked gh nothing" test ! -e "$GH_FAKE/calls"
+git -C "$T/proj" worktree add -q --no-track -b fix/normal "$T/proj/fix/normal" origin/main
+(
+    cd "$T/proj/fix/normal"
+    echo normal > normal.txt && git add normal.txt && git commit -qm "fix: normal"
+    mkdir .prs && printf -- '---\ntitle: "fix: normal"\n---\nBody.\n' > .prs/normal.md
+)
+expect_ok "an unfrozen PR draft still publishes as before" bash -c "cd '$T/proj/fix/normal' && gh-draft -y .prs/normal.md"
+check "pushed, created, and recorded in the draft" bash -c \
+    "git --git-dir='$T/remote.git' rev-parse -q --verify fix/normal && grep -q '^pr: 1' '$T/proj/fix/normal/.prs/normal.md'"
+
+echo "# checksum drift"
+( cd "$W" && echo changed >> neutral.txt )
+expect_fail "a changed tracked file fails verify" bash -c "cd '$W' && gh-draft verify .prs/neutral.md"
+expect_out "with the reason" "Staged, unstaged or untracked changes"
+expect_out "and still reports the lock" "Publication lock: active"
+git -C "$W" checkout -q neutral.txt
+cp "$W/.prs/neutral.md" "$T/draft.keep"
+echo "edited" >> "$W/.prs/neutral.md"
+expect_fail "a changed draft fails verify" bash -c "cd '$W' && gh-draft verify .prs/neutral.md"
+expect_out "naming the draft" "Mismatch: draft"
+expect_fail "and publish -n" bash -c "cd '$W' && gh-draft publish -n .prs/neutral.md"
+cp "$T/draft.keep" "$W/.prs/neutral.md"
+mkdir -p "$W/build" && echo out > "$W/build/out"
+expect_fail "new ignored build output fails verify" bash -c "cd '$W' && gh-draft verify .prs/neutral.md"
+expect_out "as extras" "Mismatch: extras"
+rm -r "$W/build"
+expect_ok "restored, verify passes again" bash -c "cd '$W' && gh-draft verify .prs/neutral.md"
+check "the baseline never changed" test "$(sha_of "$BASELINE")" == "$BASELINE_SHA"
+
+echo "# migrating freezes made before locks existed"
+new_frozen legacy
+L="$T/proj/fix/legacy"
+( cd "$L" && gh-draft freeze .prs/legacy.md ) > /dev/null
+LEGACY_LOCK=$(grep -l '"fix/legacy"' "$STATE"/locks/*.json)
+rm "$LEGACY_LOCK"   # what a freeze from the version without locks left behind
+LEGACY_BASELINE=$(grep -l '"fix/legacy"' "$STATE"/freezes/*.json)
+LEGACY_SHA=$(sha_of "$LEGACY_BASELINE")
+expect_fail "a baseline alone already blocks the branch" git -C "$L" push origin fix/legacy
+expect_fail "and its descendants" bash -c "git -C '$L' push origin \"\$(git -C '$L' commit-tree -p HEAD -m d 'HEAD^{tree}'):refs/heads/d\""
+expect_ok "verify reports the unregistered lock" bash -c "cd '$L' && gh-draft verify .prs/legacy.md"
+expect_out "as baseline only" "from the baseline only"
+expect_fail "publish needs the registration" bash -c "cd '$L' && gh-draft publish -n .prs/legacy.md"
+expect_ok "freeze registers the lock from the existing baseline" bash -c "cd '$L' && gh-draft freeze .prs/legacy.md"
+expect_out "without changing it" "baseline, which is unchanged"
+check "the baseline is byte-identical" test "$(sha_of "$LEGACY_BASELINE")" == "$LEGACY_SHA"
+expect_ok "a second run changes nothing" bash -c "cd '$L' && gh-draft freeze .prs/legacy.md"
+expect_out "and says so" "Already frozen and locked"
+new_frozen drifted
+D="$T/proj/fix/drifted"
+( cd "$D" && gh-draft freeze .prs/drifted.md ) > /dev/null
+rm "$(grep -l '"fix/drifted"' "$STATE"/locks/*.json)"
+DRIFT_BASELINE=$(grep -l '"fix/drifted"' "$STATE"/freezes/*.json)
+DRIFT_SHA=$(sha_of "$DRIFT_BASELINE")
+FROZEN_DRIFT=$(git -C "$D" rev-parse HEAD)
+( cd "$D" && echo amended >> drifted.txt && git commit -qam "fix: drifted, amended" )
+expect_fail "migrating a changed checkout reports the mismatch" bash -c "cd '$D' && gh-draft freeze .prs/drifted.md"
+expect_out "and does not accept it" "HEAD differs|Mismatch"
+check "the lock is registered from the baseline anyway" bash -c "grep -l '\"$FROZEN_DRIFT\"' $STATE/locks/*.json"
+check "the baseline is unchanged" test "$(sha_of "$DRIFT_BASELINE")" == "$DRIFT_SHA"
+expect_fail "and the originally frozen commit stays blocked" git -C "$D" push origin "$FROZEN_DRIFT:refs/heads/x"
+expect_fail "as does the branch" git -C "$D" push origin fix/drifted
+expect_ok "gh-draft locks lists every lock" gh-draft locks
+expect_out "with branch and state" "active +fix/drifted"
+
+echo "# the one-shot authorization"
+new_frozen auth
+A="$T/proj/fix/auth"
+( cd "$A" && gh-draft freeze .prs/auth.md ) > /dev/null
+AUTH_LOCK=$(basename "$(grep -l '"fix/auth"' "$STATE"/locks/*.json)" .json)
+AUTH_COMMIT=$(git -C "$A" rev-parse HEAD)
+TOKEN=$(lock_py authorize "$AUTH_LOCK" origin "$T/remote.git" fix/auth "$AUTH_COMMIT")
+expect_fail "a pending authorization does not open the branch to other pushes" git -C "$A" push origin fix/auth
+expect_fail "the token does not cover another ref name" \
+    env GH_DRAFT_PUBLISH_AUTH="$TOKEN" git -C "$A" push origin "$AUTH_COMMIT:refs/heads/other"
+expect_fail "nor an extra ref in the same push" \
+    env GH_DRAFT_PUBLISH_AUTH="$TOKEN" git -C "$A" push origin "$AUTH_COMMIT:refs/heads/fix/auth" main:refs/heads/extra
+expect_fail "nor another remote" \
+    env GH_DRAFT_PUBLISH_AUTH="$TOKEN" git -C "$A" push "$T/other.git" "$AUTH_COMMIT:refs/heads/fix/auth"
+expect_fail "a second publication of the same lock cannot start meanwhile" \
+    lock_py authorize "$AUTH_LOCK" origin "$T/remote.git" fix/auth "$AUTH_COMMIT"
+python3 - "$STATE/authorizations/$AUTH_LOCK.json" << 'EOF'
+import json, os, sys
+path = sys.argv[1]
+record = json.load(open(path))
+record["expires"] = 0
+with open(path, "w") as stream:
+    json.dump(record, stream)
+EOF
+expect_fail "an expired authorization is refused" \
+    env GH_DRAFT_PUBLISH_AUTH="$TOKEN" git -C "$A" push origin "$AUTH_COMMIT:refs/heads/fix/auth"
+TOKEN=$(lock_py authorize "$AUTH_LOCK" origin "$T/remote.git" fix/auth "$AUTH_COMMIT")
+expect_ok "the exact authorized push goes through" \
+    env GH_DRAFT_PUBLISH_AUTH="$TOKEN" git -C "$A" push -q origin "$AUTH_COMMIT:refs/heads/fix/auth"
+check "and used the authorization up" test ! -e "$STATE/authorizations/$AUTH_LOCK.json"
+git --git-dir="$T/remote.git" update-ref -d refs/heads/fix/auth
+expect_fail "so the same token cannot push again" \
+    env GH_DRAFT_PUBLISH_AUTH="$TOKEN" git -C "$A" push origin "$AUTH_COMMIT:refs/heads/fix/auth"
+check "the audit log records the use" grep -q '"event": "authorization-used"' "$STATE/publications/$AUTH_LOCK.jsonl"
+
+echo "# gh-draft publish"
+LOCK=$(basename "$(grep -l '"fix/neutral"' "$STATE"/locks/*.json)" .json)
+COMMIT=$(git -C "$W" rev-parse HEAD)
+expect_fail "--yes is not accepted" bash -c "cd '$W' && gh-draft publish -y .prs/neutral.md"
+expect_ok "a dry run shows the destination" bash -c "cd '$W' && gh-draft publish -n .prs/neutral.md"
+expect_out "repository" "repository: acme/widget"
+expect_out "remote and URL" "push to: +origin \\($T/remote.git\\)"
+expect_out "branch" "branch: +fix/neutral -> refs/heads/fix/neutral \\(new\\)"
+expect_out "commit" "commit: +$COMMIT"
+expect_out "signature" "signature: +good"
+expect_out "title" "PR title: +fix: neutral"
+expect_out "base" "PR base: +main"
+expect_fail "without a terminal it refuses" bash -c "cd '$W' && setsid -w gh-draft publish .prs/neutral.md < /dev/null"
+expect_out "saying so" "there is none"
+expect_fail "a wrong confirmation refuses" bash -c "cd '$W' && python3 '$T/tty-run' 'yes' '' gh-draft publish .prs/neutral.md"
+check "nothing was pushed or authorized" bash -c \
+    "! git --git-dir='$T/remote.git' rev-parse -q --verify refs/heads/fix/neutral && ! ls $STATE/authorizations/$LOCK.json"
+expect_fail "the lock is still in place" git -C "$W" push origin fix/neutral
+
+# Interrupted: the remote's pre-receive waits, and Ctrl-C arrives meanwhile.
+mkdir -p "$T/remote-hooks"
+printf '#!/bin/sh\necho waiting-in-pre-receive >&2\nsleep 30\n' > "$T/remote-hooks/pre-receive"
+chmod +x "$T/remote-hooks/pre-receive"
+git --git-dir="$T/remote.git" config core.hooksPath "$T/remote-hooks"
+expect_fail "an interrupted publish stops" bash -c \
+    "cd '$W' && python3 '$T/tty-run' '${COMMIT:0:12}' 'waiting-in-pre-receive' gh-draft publish .prs/neutral.md"
+git --git-dir="$T/remote.git" config --unset core.hooksPath
+check "and leaves nothing pushed" bash -c "! git --git-dir='$T/remote.git' rev-parse -q --verify refs/heads/fix/neutral"
+check "and no authorization behind" test ! -e "$STATE/authorizations/$LOCK.json"
+check "and no completed publication" bash -c "! grep -q '\"completed\"' '$STATE/publications/$LOCK.jsonl'"
+expect_fail "and the lock in place" git -C "$W" push origin fix/neutral
+
+# Partial success: the push works, the PR creation fails.
+touch "$GH_FAKE/fail-create"
+expect_fail "publish with a failing PR creation" bash -c \
+    "cd '$W' && python3 '$T/tty-run' '${COMMIT:0:12}' '' gh-draft publish .prs/neutral.md"
+expect_out "says how to resume" "Run 'gh-draft publish .prs/neutral.md' again"
+check "the exact commit was pushed" test "$(git --git-dir="$T/remote.git" rev-parse refs/heads/fix/neutral)" == "$COMMIT"
+expect_fail "the lock still blocks descendants meanwhile" git -C "$T/proj/descendant" push origin descendant
+expect_ok "verify says the publication is in progress" bash -c "cd '$W' && gh-draft verify .prs/neutral.md"
+expect_out "in progress" "Publication in progress"
+rm "$GH_FAKE/fail-create"
+expect_ok "a rerun skips the push and creates the PR" bash -c \
+    "cd '$W' && python3 '$T/tty-run' '${COMMIT:0:12}' '' gh-draft publish .prs/neutral.md"
+expect_out "the branch was already there" "already at this commit"
+check "exactly one PR for the branch" test "$(awk -F '\t' '$4 == "fix/neutral"' "$GH_FAKE/prs" | wc -l)" -eq 1
+check "the PR was created with the draft's title, base and head" \
+    grep -q -- "pr create --repo acme/widget --title fix: neutral --base main --body .* --draft --head fix/neutral" "$GH_FAKE/calls"
+check "the draft records the PR" grep -q '^pr: 2' "$W/.prs/neutral.md"
+EVENTS=$(python3 -c 'import json, sys; print(" ".join(json.loads(l)["event"] for l in open(sys.argv[1])))' \
+    "$STATE/publications/$LOCK.jsonl")
+check "the audit log tells the whole story" test "$EVENTS" == \
+    "authorized authorization-used authorized authorization-used pushed pr-failed pr-created completed"
+expect_ok "the lock no longer blocks the branch" git -C "$T/proj/descendant" push -q origin descendant
+expect_ok "verify reports the publication" bash -c "cd '$W' && gh-draft verify .prs/neutral.md"
+expect_out "as completed" "Publication: completed"
+expect_fail "publish does not run twice" bash -c "cd '$W' && gh-draft publish -n .prs/neutral.md"
+
+# Partial success the other way: GitHub created the PR, but gh reported a failure.
+new_frozen second
+S2="$T/proj/fix/second"
+( cd "$S2" && gh-draft freeze .prs/second.md ) > /dev/null
+C2=$(git -C "$S2" rev-parse HEAD)
+touch "$GH_FAKE/fail-after-create"
+expect_fail "publish when gh fails after creating the PR" bash -c \
+    "cd '$S2' && python3 '$T/tty-run' '${C2:0:12}' '' gh-draft publish .prs/second.md"
+rm "$GH_FAKE/fail-after-create"
+expect_ok "a rerun finds the PR instead of creating another" bash -c \
+    "cd '$S2' && python3 '$T/tty-run' '${C2:0:12}' '' gh-draft publish .prs/second.md"
+expect_out "found it" "Found PR: https://github.com/acme/widget/pull/3"
+check "still exactly one PR for the branch" test "$(awk -F '\t' '$4 == "fix/second"' "$GH_FAKE/prs" | wc -l)" -eq 1
+
+# An unsigned frozen commit is not published.
+git -C "$T/proj" worktree add -q --no-track -b fix/unsigned "$T/proj/fix/unsigned" origin/main
+(
+    cd "$T/proj/fix/unsigned"
+    echo u > unsigned.txt && git add unsigned.txt && git -c commit.gpgsign=false commit -qm "fix: unsigned"
+    mkdir .prs && printf -- '---\ntitle: "fix: unsigned"\n---\nBody.\n' > .prs/unsigned.md
+    gh-draft freeze .prs/unsigned.md > /dev/null
+)
+expect_fail "an unsigned frozen commit is not published" bash -c "cd '$T/proj/fix/unsigned' && gh-draft publish -n .prs/unsigned.md"
+expect_out "for that reason" "no good signature"
+
+echo
+echo "$PASS passed, $FAIL failed"
+[[ $FAIL -eq 0 ]]

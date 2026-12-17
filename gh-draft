@@ -29,6 +29,27 @@ usage() {
     cat << 'EOF'
 Usage: gh-draft [options] <draft.md>
    or: gh-draft get [options] <number> [dest]
+   or: gh-draft freeze <draft.md> [--expect SHA256]
+   or: gh-draft verify <draft.md> [--expect SHA256]
+   or: gh-draft publish [-n] [--remote NAME] <draft.md>
+   or: gh-draft locks
+
+Local only (Python 3.9+): freeze a clean checkout and its ignored draft once
+in ~/.local/state/gh-draft/freezes. Verify before pushing, from the same
+worktree. Includes ignored build output. Neither command publishes or
+replaces a baseline.
+
+A freeze also registers a publication lock (~/.local/state/gh-draft/locks)
+for the repository and branch. The global pre-push hook then refuses every
+push that would publish the branch or its unpublished commits, from any
+worktree, under any ref name; plain gh-draft refuses the draft. Run freeze
+on a draft frozen before locks existed to register its lock from the
+existing baseline. verify reports whether the lock and the hook are active.
+Nothing unlocks a freeze except 'gh-draft publish': it checks the freeze,
+shows the destination, asks on the terminal (no --yes), authorizes exactly
+one push of the frozen commit, creates the PR, and only then releases the
+lock. Run it again after an interruption or failure; it resumes without a
+duplicate PR. 'gh-draft locks' lists the locks.
 
 Create or update a GitHub issue or pull request from a markdown draft with
 YAML frontmatter. Without a recorded 'issue:'/'pr:' number the draft is
@@ -737,19 +758,9 @@ create_pr() {
         die "refusing to create a PR from '$branch' — use a feature branch"
     fi
 
-    base=$(fm_token base)
-    if [[ -z "$base" ]]; then
-        base=$(gh repo view "$REPO" --json defaultBranchRef --jq '.defaultBranchRef.name' 2>/dev/null) || true
-        base="${base:-main}"
-    fi
-
-    local args=(--repo "$REPO" --title "$TITLE" --base "$base" --body "$BODY")
-    local l a r
-    for l in "${LABELS[@]}"; do args+=(--label "$l"); done
-    for a in "${ASSIGNEES[@]}"; do args+=(--assignee "$a"); done
-    for r in "${REVIEWERS[@]}"; do args+=(--reviewer "$r"); done
-    if [[ -n "$MILESTONE" ]]; then args+=(--milestone "$MILESTONE"); fi
-    if [[ "$(fm_token draft)" == "true" ]]; then args+=(--draft); fi
+    pr_build_args
+    base="$PR_BASE"
+    local args=("${PR_ARGS[@]}")
 
     if [[ "$DRY_RUN" == true ]]; then
         info "[dry-run] would push '$branch' and create a PR on $REPO: $TITLE (base: $base); nothing pushed or created."
@@ -770,6 +781,211 @@ create_pr() {
     echo "Created: $url"
     num="${url##*/}"
     finish_draft_after_create "$num"
+}
+
+# PR_ARGS/PR_BASE for 'gh pr create' from the draft. With 'strict', a base
+# that cannot be determined is an error instead of falling back to main.
+pr_build_args() {
+    PR_BASE=$(fm_token base)
+    if [[ -z "$PR_BASE" ]]; then
+        PR_BASE=$(gh repo view "$REPO" --json defaultBranchRef --jq '.defaultBranchRef.name' 2>/dev/null) || PR_BASE=""
+        if [[ -z "$PR_BASE" ]]; then
+            [[ "${1:-}" == strict ]] && die "cannot determine the default branch of $REPO; set 'base:' in the draft"
+            PR_BASE=main
+        fi
+    fi
+    PR_ARGS=(--repo "$REPO" --title "$TITLE" --base "$PR_BASE" --body "$BODY")
+    local l a r
+    for l in "${LABELS[@]}"; do PR_ARGS+=(--label "$l"); done
+    for a in "${ASSIGNEES[@]}"; do PR_ARGS+=(--assignee "$a"); done
+    for r in "${REVIEWERS[@]}"; do PR_ARGS+=(--reviewer "$r"); done
+    if [[ -n "$MILESTONE" ]]; then PR_ARGS+=(--milestone "$MILESTONE"); fi
+    if [[ "$(fm_token draft)" == "true" ]]; then PR_ARGS+=(--draft); fi
+}
+
+# --- publish a frozen PR (gh-draft publish) ---------------------------------
+# The only way a locked branch reaches GitHub. It checks the freeze, shows what
+# would happen, asks on the terminal, and pushes one ref under a one-shot
+# authorization that the pre-push hook consumes. Each step is recorded in
+# ~/.local/state/gh-draft/publications, and the lock is released only once the
+# PR exists. After an interruption or failure the lock is still in place, and
+# a rerun resumes: it skips a push that already happened and looks for an
+# existing PR before creating one.
+
+# owner/repo of a GitHub remote URL, or nothing.
+github_repo_of() {
+    local u="${1%/}"
+    u="${u%.git}"
+    if [[ "$u" =~ ^(https://|ssh://git@|git@)github\.com[:/]([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)$ ]]; then
+        printf '%s\n' "${BASH_REMATCH[2]}"
+    fi
+    return 0
+}
+
+# The first remote whose URL points at owner/repo.
+remote_for_repo() {
+    local r have
+    while IFS= read -r r; do
+        have=$(github_repo_of "$(git config "remote.$r.url" 2>/dev/null)")
+        if [[ -n "$have" && "${have,,}" == "${1,,}" ]]; then
+            printf '%s\n' "$r"
+            return 0
+        fi
+    done < <(git remote)
+    return 0
+}
+
+# The commit REMOTE has at refs/heads/BRANCH, or nothing. Read-only.
+remote_branch_oid() {
+    local listing oid name
+    listing=$(git ls-remote "$1" "refs/heads/$2") || return 1
+    while read -r oid name; do
+        if [[ "$name" == "refs/heads/$2" ]]; then printf '%s\n' "$oid"; fi
+    done <<< "$listing"
+    return 0
+}
+
+PUBLISH_LOCK=""
+publish_revoke() {
+    if [[ -n "$PUBLISH_LOCK" ]]; then lock_py revoke "$PUBLISH_LOCK" >/dev/null 2>&1 || true; fi
+}
+
+# Asks on the terminal itself, so neither --yes, a pipe nor a missing terminal
+# can answer for you.
+publish_confirm() {
+    local reply
+    if ! { : </dev/tty; } 2>/dev/null; then
+        info "gh-draft publish asks for confirmation on a terminal, and there is none."
+        return 1
+    fi
+    printf 'Publish exactly this? Type the first 12 characters of the commit to confirm: ' >/dev/tty
+    IFS= read -r reply </dev/tty || reply=""
+    [[ "$reply" == "${1:0:12}" ]]
+}
+
+publish_pr() {
+    [[ "$TYPE" == "pr" ]] || die "gh-draft publish is for pull request drafts"
+    [[ "$MODE" == "create" ]] || die "the draft records pr: $NUMBER; a frozen draft is published once, as a new PR"
+
+    local facts key value
+    facts=$(lock_py publish-check "$DRAFT") || exit 1
+    local -A F=()
+    while IFS=$'\t' read -r key value; do F[$key]="$value"; done <<< "$facts"
+    local lock="${F[lock]:-}" branch="${F[branch]:-}" commit="${F[commit]:-}"
+    [[ -n "$lock" && -n "$branch" && "$commit" =~ ^[0-9a-f]{40,64}$ ]] || die "unexpected output from the freeze check"
+    [[ "$(git symbolic-ref --short HEAD 2>/dev/null)" == "$branch" ]] || die "run gh-draft publish in the frozen worktree"
+
+    local remote="$OPT_REMOTE" url raw head_repo head_spec
+    [[ -n "$remote" ]] || remote=$(git config "branch.$branch.remote" 2>/dev/null) || true
+    [[ -n "$remote" ]] || remote=$(remote_for_repo "$REPO")
+    [[ -n "$remote" ]] || die "no remote points at $REPO; pass --remote NAME"
+    url=$(git remote get-url --push "$remote" 2>/dev/null) || die "unknown remote '$remote'"
+    raw=$(git config "remote.$remote.url" 2>/dev/null) || raw=""
+    head_repo=$(github_repo_of "$raw")
+    [[ -n "$head_repo" ]] || head_repo=$(github_repo_of "$url")
+    if [[ -n "$head_repo" && "${head_repo,,}" != "${REPO,,}" ]]; then
+        head_spec="${head_repo%%/*}:$branch"
+    else
+        head_spec="$branch"
+    fi
+    pr_build_args strict
+
+    # Where the remote branch and any PR for it stand (read-only).
+    local remote_oid prs pr_url="${F[pr]:-}" count=0 n u oid
+    remote_oid=$(remote_branch_oid "$remote" "$branch") || die "cannot read refs from '$remote'; nothing published"
+    if [[ -n "$remote_oid" && "$remote_oid" != "$commit" ]]; then
+        die "'$remote' already has $branch at another commit; nothing published"
+    fi
+    prs=$(gh pr list --repo "$REPO" --head "$branch" --state all --json number,url,headRefOid \
+        --jq '.[] | "\(.number)\t\(.url)\t\(.headRefOid)"') || die "cannot list pull requests on $REPO; nothing published"
+    while IFS=$'\t' read -r n u oid; do
+        [[ -n "$n" ]] || continue
+        count=$((count + 1))
+        [[ "$oid" == "$commit" ]] || die "PR #$n on $REPO already uses the head '$branch' at another commit; nothing published"
+        pr_url="$u"
+    done <<< "$prs"
+    [[ $count -le 1 ]] || die "several PRs on $REPO use the head '$branch'; nothing published"
+
+    local steps state
+    if [[ -n "$pr_url" ]]; then
+        steps="record the existing PR $pr_url, then release the lock"
+    elif [[ -n "$remote_oid" ]]; then
+        steps="create the PR (the branch is already pushed at this commit), then release the lock"
+    else
+        steps="push exactly this commit to this one ref, create the PR, then release the lock"
+    fi
+    if [[ -n "$remote_oid" ]]; then state="already at this commit"; else state="new"; fi
+    info "=== gh-draft publish: what would be published ==="
+    info "  repository: $REPO"
+    info "  push to:    $remote ($url)"
+    info "  branch:     $branch -> refs/heads/$branch ($state)"
+    info "  commit:     $commit"
+    info "              ${F[subject]:-}"
+    info "  signature:  ${F[signature]:-}"
+    info "  PR title:   $TITLE"
+    info "  PR base:    $PR_BASE"
+    info "  PR head:    $head_spec"
+    if [[ "$(fm_token draft)" == "true" ]]; then info "  draft PR:   yes"; fi
+    if [[ ${#LABELS[@]} -gt 0 ]]; then info "  labels:     ${LABELS[*]}"; fi
+    if [[ ${#ASSIGNEES[@]} -gt 0 ]]; then info "  assignees:  ${ASSIGNEES[*]}"; fi
+    if [[ ${#REVIEWERS[@]} -gt 0 ]]; then info "  reviewers:  ${REVIEWERS[*]}"; fi
+    if [[ -n "$MILESTONE" ]]; then info "  milestone:  $MILESTONE"; fi
+    info "  body:       $(printf '%s\n' "$BODY" | wc -l) lines from $DRAFT"
+    info "  freeze:     lock ${lock:0:12}, baseline SHA-256 ${F[fingerprint]:-}"
+    info "  steps:      $steps"
+
+    if [[ "$DRY_RUN" == true ]]; then
+        info "[dry-run] nothing pushed, created or released."
+        return 0
+    fi
+    if ! publish_confirm "$commit"; then
+        info "Not confirmed; nothing published, and the lock stays in place."
+        exit 1
+    fi
+    # The prompt may have waited a while: check the freeze again.
+    [[ "$(lock_py publish-check "$DRAFT")" == "$facts" ]] || die "the freeze changed while waiting for confirmation; nothing published"
+
+    if [[ -z "$remote_oid" ]]; then
+        local token
+        token=$(lock_py authorize "$lock" "$remote" "$url" "$branch" "$commit") || exit 1
+        PUBLISH_LOCK="$lock"
+        trap publish_revoke EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        trap 'exit 129' HUP
+        info "Pushing $commit to $remote as refs/heads/$branch..."
+        if ! GH_DRAFT_PUBLISH_AUTH="$token" git -c push.followTags=false push --no-follow-tags \
+                --recurse-submodules=no "$remote" "$commit:refs/heads/$branch"; then
+            publish_revoke
+            lock_py record "$lock" push-failed remote="$remote" || true
+            die "the push failed; the lock stays in place. Run 'gh-draft publish $DRAFT' again."
+        fi
+        publish_revoke
+        remote_oid=$(remote_branch_oid "$remote" "$branch") ||
+            die "pushed, but cannot read '$remote' back; the lock stays in place. Run 'gh-draft publish $DRAFT' again."
+        [[ "$remote_oid" == "$commit" ]] ||
+            die "'$remote' does not show $branch at $commit after the push; the lock stays in place"
+        lock_py record "$lock" pushed remote="$remote" url="$url" ref="refs/heads/$branch" commit="$commit"
+        git branch --set-upstream-to="$remote/$branch" "$branch" >/dev/null 2>&1 ||
+            info "Note: no upstream set for $branch (no $remote/$branch tracking ref)."
+    fi
+
+    if [[ -z "$pr_url" ]]; then
+        info "Creating PR on $REPO: $TITLE (base: $PR_BASE, head: $head_spec)"
+        if ! pr_url=$(gh pr create "${PR_ARGS[@]}" --head "$head_spec" | tail -n 1) ||
+                [[ ! "$pr_url" =~ /pull/[0-9]+$ ]]; then
+            lock_py record "$lock" pr-failed || true
+            die "the branch is pushed but no PR was recorded; the lock stays in place. Run 'gh-draft publish $DRAFT' again: it skips the push and looks for an existing PR before creating one."
+        fi
+        echo "Created: $pr_url"
+        lock_py record "$lock" pr-created url="$pr_url"
+    else
+        info "Found PR: $pr_url"
+        lock_py record "$lock" pr-found url="$pr_url"
+    fi
+    lock_py record "$lock" completed commit="$commit" url="$pr_url"
+    info "Published; lock ${lock:0:12} is released. The record stays in ~/.local/state/gh-draft/publications."
+    finish_draft_after_create "${pr_url##*/}"
 }
 
 # --- update -----------------------------------------------------------------
@@ -971,6 +1187,806 @@ run_update() {
     return 0
 }
 
+
+# --- local-only commands: freeze, verify, publication locks -----------------
+# Python, passed with -c rather than on stdin: the pre-push hook feeds
+# 'lock-check' the ref updates on stdin. Details: gh-draft-publication-lock.md.
+IFS= read -r -d '' GH_DRAFT_LOCK_PY <<'PY_LOCK' || true
+"""gh-draft's local-only commands: freeze, verify, publication locks, pre-push check."""
+import argparse
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import stat
+import subprocess
+import sys
+import time
+
+STATE = Path.home() / ".local/state/gh-draft"
+FREEZES = STATE / "freezes"
+LOCKS = STATE / "locks"
+PUBLICATIONS = STATE / "publications"
+AUTHORIZATIONS = STATE / "authorizations"
+AUTH_ENV = "GH_DRAFT_PUBLISH_AUTH"
+AUTH_TTL = 15 * 60
+# The pre-push hook carries this marker; verify looks for it.
+HOOK_MARKER = "gh-draft-publication-lock"
+CHECKER = Path.home() / "Git/xai/scripts/main/gh-draft"
+OID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+LOCK_ID = re.compile(r"[0-9a-f]{64}")
+EVENTS = ("authorized", "authorization-used", "authorization-revoked", "authorization-expired",
+          "push-failed", "pushed", "pr-failed", "pr-created", "pr-found", "completed")
+
+
+def snapshot(root, draft):
+    if root.is_symlink() or any(k in os.environ for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")):
+        raise ValueError("Use the original checkout without Git path overrides")
+
+    def git(*args):
+        return subprocess.check_output(["git", "--no-optional-locks", "-c", "core.fsmonitor=false",
+                                        *args], cwd=root)
+
+    branch = git("branch", "--show-current").rstrip(b"\n").decode()
+    commit = git("rev-parse", "HEAD").strip().decode()
+    if not branch:
+        raise ValueError("Detached HEAD")
+    draft_path = root / draft
+    if draft_path.resolve() != draft_path or not draft_path.is_file():
+        raise ValueError("Draft must be a regular file without symlinks")
+
+    def check():
+        if git("rev-parse", "--show-prefix") != b"\n" or git("branch", "--show-current").strip() != branch.encode():
+            raise ValueError("Wrong checkout or branch")
+        if git("rev-parse", "HEAD").strip() != commit.encode():
+            raise ValueError("HEAD differs from the frozen commit")
+        if git("status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"):
+            raise ValueError("Staged, unstaged or untracked changes; inspect git status")
+        if draft_path.resolve() != draft_path or not draft_path.is_file():
+            raise ValueError("Missing or symlinked draft")
+        git("check-ignore", "-q", "--", draft)
+
+    check()
+    tracked = set(git("ls-files", "-z").split(b"\0")[:-1])
+    sums = {name: hashlib.sha256() for name in ("checkout", "draft", "extras")}
+
+    def visit(directory):
+        for path in sorted(directory.iterdir(), key=lambda p: os.fsencode(p.name)):
+            if path == root / ".git":
+                continue
+            name = os.fsencode(path.relative_to(root))
+            mode = path.lstat().st_mode
+            if stat.S_ISDIR(mode):
+                visit(path)
+                continue
+            if stat.S_ISLNK(mode):
+                digest = hashlib.sha256(os.readlink(os.fsencode(path)))
+            elif stat.S_ISREG(mode):
+                digest = hashlib.sha256()
+                with path.open("rb") as stream:
+                    for block in iter(lambda: stream.read(1024 * 1024), b""):
+                        digest.update(block)
+            else:
+                raise ValueError(f"Unsupported special file: {name!r}")
+            group = "draft" if name == draft.encode() else "checkout" if name in tracked else "extras"
+            sums[group].update(name + b"\0" + str(mode).encode() + b"\0" + digest.digest())
+
+    visit(root)
+    check()
+    return dict(version=1, branch=branch, commit=commit, path=draft,
+                **{name: value.hexdigest() for name, value in sums.items()})
+
+
+def fingerprint(record):
+    return hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
+
+
+def draft_digest(draft, mode, content):
+    """The 'draft' value snapshot() computes for one draft file."""
+    return hashlib.sha256(os.fsencode(draft) + b"\0" + str(mode).encode() + b"\0"
+                          + hashlib.sha256(content).digest()).hexdigest()
+
+
+def baseline_path(root, draft, create):
+    directory = FREEZES
+    if directory.resolve().is_relative_to(root):
+        raise ValueError("State must be outside the checkout")
+    if create:
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    metadata = directory.lstat()
+    if (not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.getuid()
+            or stat.S_IMODE(metadata.st_mode) != 0o700):
+        raise ValueError("Expected a private 0700 state directory outside the checkout")
+    key = hashlib.sha256(os.fsencode(root / draft)).hexdigest()
+    return directory / (key + ".json")
+
+
+def locate(file):
+    root = Path(os.fsdecode(subprocess.check_output(
+        ["git", "--no-optional-locks", "rev-parse", "--show-toplevel"]).rstrip(b"\n")))
+    return root, str(file.absolute().relative_to(root))
+
+
+# --- private state ------------------------------------------------------------
+
+def now():
+    return time.strftime("%Y-%m-%dT%H:%M:%S%z")
+
+
+def short(lock_id):
+    return lock_id[:21] if lock_id.startswith("baseline-") else lock_id[:12]
+
+
+def present(path):
+    return os.path.lexists(path)
+
+
+def private_dir(directory, create=False):
+    if create:
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    metadata = directory.lstat()
+    if (not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.getuid()
+            or stat.S_IMODE(metadata.st_mode) != 0o700):
+        raise ValueError(f"Expected a private 0700 directory: {directory}")
+    return directory
+
+
+def read_private(path):
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(descriptor, "rb") as stream:
+        metadata = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid()
+                or stat.S_IMODE(metadata.st_mode) != 0o600):
+            raise ValueError(f"Expected a private 0600 file: {path}")
+        return stream.read()
+
+
+def read_record(path):
+    record = json.loads(read_private(path))
+    if not isinstance(record, dict):
+        raise ValueError(f"Not a record: {path}")
+    return record
+
+
+def write_record(path, record):
+    """Write a new record atomically; never replaces an existing one."""
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    with open(temporary, "x") as stream:
+        os.fchmod(stream.fileno(), 0o600)
+        json.dump(record, stream, sort_keys=True, indent=1)
+        stream.write("\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    try:
+        os.link(temporary, path)
+    finally:
+        os.unlink(temporary)
+
+
+def append_event(lock_id, event, **fields):
+    if event not in EVENTS:
+        raise ValueError(f"Unknown event: {event}")
+    private_dir(PUBLICATIONS, create=True)
+    line = json.dumps(dict(fields, event=event, time=now(), pid=os.getpid()), sort_keys=True) + "\n"
+    descriptor = os.open(PUBLICATIONS / f"{lock_id}.jsonl",
+                         os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        metadata = os.fstat(descriptor)
+        if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid()
+                or stat.S_IMODE(metadata.st_mode) != 0o600):
+            raise ValueError("Expected a private 0600 publication record")
+        os.write(descriptor, line.encode())
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def events(lock_id):
+    path = PUBLICATIONS / f"{lock_id}.jsonl"
+    if not present(path):
+        return []
+    private_dir(PUBLICATIONS)
+    result = []
+    for line in read_private(path).decode().splitlines():
+        if line.strip():
+            event = json.loads(line)
+            if not isinstance(event, dict):
+                raise ValueError(f"Invalid publication record: {path}")
+            result.append(event)
+    return result
+
+
+def completed(lock):
+    """Whether the publication finished. An unreadable record counts as not finished."""
+    if lock["implicit"]:
+        return False
+    try:
+        return any(e.get("event") == "completed" and e.get("commit") == lock["commit"]
+                   for e in events(lock["id"]))
+    except (OSError, ValueError):
+        return False
+
+
+# --- locks --------------------------------------------------------------------
+
+def validate_lock(record, path):
+    problem = ValueError(f"Invalid lock record: {path}")
+    if record.get("kind") != "publication-lock" or record.get("version") != 1 or record.get("id") != path.stem:
+        raise problem
+    if not isinstance(record.get("branch"), str) or not record["branch"]:
+        raise problem
+    if not isinstance(record.get("commit"), str) or not OID.fullmatch(record["commit"]):
+        raise problem
+    for key in ("family", "protected", "anchors"):
+        values = record.get(key)
+        if not isinstance(values, list) or not all(isinstance(v, str) and OID.fullmatch(v) for v in values):
+            raise problem
+    if not record["family"] or not set(record["anchors"]) <= set(record["protected"]):
+        raise problem
+    if not isinstance(record.get("baseline"), str):
+        raise problem
+    return dict(record, implicit=False)
+
+
+def load_locks():
+    """Every lock: the registered ones, plus one for each baseline no lock claims.
+
+    Raises when any record cannot be read, so that callers fail closed.
+    """
+    locks, claimed = [], set()
+    if present(LOCKS):
+        private_dir(LOCKS)
+        for path in sorted(LOCKS.iterdir()):
+            if path.suffix == ".json" and not path.name.startswith("."):
+                lock = validate_lock(read_record(path), path)
+                locks.append(lock)
+                claimed.add(lock["baseline"])
+    if present(FREEZES):
+        private_dir(FREEZES)
+        for path in sorted(FREEZES.iterdir()):
+            if path.suffix != ".json" or path.name.startswith(".") or path.name in claimed:
+                continue
+            baseline = read_record(path)
+            branch, commit = baseline.get("branch"), baseline.get("commit")
+            if not isinstance(branch, str) or not branch or not isinstance(commit, str) or not OID.fullmatch(commit):
+                raise ValueError(f"Invalid baseline: {path}")
+            locks.append(dict(id="baseline-" + path.stem, implicit=True, branch=branch, commit=commit,
+                              family=[], protected=[commit], anchors=[], baseline=path.name))
+    return locks
+
+
+def lock_for(baseline):
+    for lock in load_locks():
+        if lock["baseline"] == baseline.name:
+            return lock
+    raise ValueError(f"No lock or baseline for {baseline}")
+
+
+def registered_lock(lock_id):
+    if not LOCK_ID.fullmatch(lock_id):
+        raise ValueError("Invalid lock id")
+    path = LOCKS / f"{lock_id}.json"
+    private_dir(LOCKS)
+    return validate_lock(read_record(path), path)
+
+
+def git(*args, cwd=None, data=None, check=True):
+    result = subprocess.run(["git", "--no-optional-locks", "-c", "core.fsmonitor=false", *args],
+                            cwd=cwd, input=data, capture_output=True)
+    if check and result.returncode:
+        raise ValueError(f"git {args[0]} failed: " + result.stderr.decode(errors="replace").strip()[:300])
+    return result
+
+
+def out(*args, **kwargs):
+    return git(*args, **kwargs).stdout.decode().strip()
+
+
+def batch_check(specs, cwd=None):
+    """(object name, type) per spec, or (None, 'missing')."""
+    if not specs:
+        return []
+    lines = git("cat-file", "--batch-check=%(objectname) %(objecttype)", cwd=cwd,
+                data="".join(spec + "\n" for spec in specs).encode()).stdout.decode().splitlines()
+    if len(lines) != len(specs):
+        raise ValueError("Unexpected git cat-file output")
+    result = []
+    for line in lines:
+        parts = line.split()
+        if len(parts) == 2 and parts[1] == "missing":
+            result.append((None, "missing"))
+        elif len(parts) == 2 and OID.fullmatch(parts[0]):
+            result.append((parts[0], parts[1]))
+        else:
+            raise ValueError("Unexpected git cat-file output")
+    return result
+
+
+def objects_here(oids, cwd=None):
+    oids = sorted(set(oids))
+    return {oid for oid, (_, kind) in zip(oids, batch_check(oids, cwd)) if kind != "missing"}
+
+
+def is_ancestor(ancestor, descendant):
+    code = git("merge-base", "--is-ancestor", ancestor, descendant, check=False).returncode
+    if code not in (0, 1):
+        raise ValueError("git merge-base failed")
+    return code == 0
+
+
+def unpublished(commit, cwd=None):
+    """Commits of COMMIT not on any remote-tracking ref, and the lowest of them."""
+    rows = [line.split() for line in out("rev-list", "--parents", commit, "--not", "--remotes",
+                                         cwd=cwd).splitlines()]
+    protected = [row[0] for row in rows]
+    inside = set(protected)
+    anchors = [row[0] for row in rows if not inside.intersection(row[1:])]
+    return protected, anchors
+
+
+def lock_id(family, branch, commit):
+    return hashlib.sha256(json.dumps([family, branch, commit]).encode()).hexdigest()
+
+
+def same_repository(lock, family, root):
+    if lock["implicit"]:
+        return lock["commit"] in objects_here([lock["commit"]], root)
+    return bool(set(lock["family"]) & set(family))
+
+
+def check_conflicts(root, baseline_name, family, branch, commit):
+    identifier = lock_id(family, branch, commit)
+    for other in load_locks():
+        if other["baseline"] == baseline_name:
+            if not other["implicit"] and other["id"] != identifier:
+                raise ValueError(f"This baseline already belongs to lock {short(other['id'])}")
+            continue
+        if other["branch"] == branch and same_repository(other, family, root) and not completed(other):
+            raise ValueError(f"The branch already has an active publication lock ({short(other['id'])}). "
+                             "Locks are never replaced; see 'Recovery' in gh-draft-publication-lock.md")
+    return identifier
+
+
+def register_lock(root, draft, baseline_file, saved, origin):
+    """Create the lock for a baseline, from the baseline's branch and commit."""
+    branch, commit = saved["branch"], saved["commit"]
+    if git("cat-file", "-e", commit + "^{commit}", cwd=root, check=False).returncode:
+        raise ValueError("The frozen commit is not in this repository")
+    family = sorted(out("rev-list", "--max-parents=0", commit, cwd=root).split())
+    identifier = check_conflicts(root, baseline_file.name, family, branch, commit)
+    path = LOCKS / f"{identifier}.json"
+    if present(path):
+        return registered_lock(identifier), False
+    protected, anchors = unpublished(commit, root)
+    draft_path = root / draft
+    content = draft_path.read_bytes()
+    same_draft = draft_digest(draft, draft_path.lstat().st_mode, content) == saved.get("draft")
+    record = dict(
+        kind="publication-lock", version=1, id=identifier, origin=origin, created=now(),
+        branch=branch, commit=commit, family=family, protected=protected, anchors=anchors,
+        baseline=baseline_file.name, fingerprint=fingerprint(saved),
+        draft=draft, draft_abs=str(draft_path),
+        # Only a draft that still matches the baseline identifies copies of it.
+        draft_sha256=hashlib.sha256(content).hexdigest() if same_draft else None,
+        worktree=str(root),
+        common_dir=os.path.realpath(root / out("rev-parse", "--git-common-dir", cwd=root)))
+    private_dir(LOCKS, create=True)
+    write_record(path, record)
+    return dict(record, implicit=False), True
+
+
+def checker_path():
+    if os.access(CHECKER, os.X_OK):
+        return str(CHECKER)
+    return shutil.which("gh-draft")
+
+
+def guard_status(root):
+    """Whether a push from ROOT runs a pre-push hook that checks the locks."""
+    hook = Path(root, out("rev-parse", "--git-path", "hooks", cwd=root)) / "pre-push"
+    try:
+        text = hook.read_text(errors="replace")
+    except OSError:
+        return False, f"no pre-push hook at {hook}"
+    if not os.access(hook, os.X_OK):
+        return False, f"{hook} is not executable"
+    if HOOK_MARKER not in text:
+        return False, f"{hook} does not check publication locks"
+    if not checker_path():
+        return False, f"{hook} cannot find gh-draft, so it refuses every push"
+    return True, str(hook)
+
+
+def report_protection(root, lock, done):
+    if done:
+        finished = [e for e in events(lock["id"]) if e.get("event") == "completed"][-1]
+        print(f"Publication: completed {finished.get('time')} ({finished.get('url', 'no URL recorded')}); "
+              f"lock {short(lock['id'])} no longer blocks pushes.")
+        return True
+    if lock["implicit"]:
+        print("Publication lock: active, from the baseline only. Run 'gh-draft freeze <draft>' once "
+              "to register it; 'gh-draft publish' needs the registration.")
+    else:
+        print(f"Publication lock: active (lock {short(lock['id'])}, branch {lock['branch']}, "
+              f"{len(lock['protected'])} unpublished commit(s)).")
+        if any(e.get("event") == "pushed" for e in events(lock["id"])):
+            print("Publication in progress: the branch is pushed, the PR is not recorded yet. "
+                  "Run 'gh-draft publish <draft>' again to finish.")
+    active, where = guard_status(root)
+    print(f"Pre-push guard: {'active' if active else 'NOT ACTIVE'} ({where})")
+    return active
+
+
+def integrity(root, draft, saved, expect):
+    actual = snapshot(root, draft)
+    digest = fingerprint(actual)
+    if expect is not None and expect != digest:
+        raise ValueError(f"Fingerprint differs from the pinned SHA-256: {digest}")
+    if saved != actual:
+        changed = [key for key in actual if saved.get(key) != actual[key]]
+        raise ValueError("Mismatch: " + (", ".join(changed) or "invalid baseline"))
+    print("PASS: branch, commit, checkout, ignored draft and extras match.")
+    print(f"SHA-256: {digest}")
+    print("Local integrity only. Check disclosure and the public base separately.")
+    return actual
+
+
+# --- commands -----------------------------------------------------------------
+
+def cmd_freeze(args):
+    root, draft = locate(args.file)
+    path = baseline_path(root, draft, True)
+    if present(path):
+        return migrate(root, draft, path, args)
+    actual = snapshot(root, draft)
+    digest = fingerprint(actual)
+    if args.expect is not None and args.expect != digest:
+        raise ValueError(f"Fingerprint differs from the pinned SHA-256: {digest}")
+    family = sorted(out("rev-list", "--max-parents=0", actual["commit"], cwd=root).split())
+    check_conflicts(root, path.name, family, actual["branch"], actual["commit"])
+    with path.open("x") as stream:
+        os.fchmod(stream.fileno(), 0o600)
+        json.dump(actual, stream, sort_keys=True)
+    print(f"Frozen: {path}")
+    lock, _ = register_lock(root, draft, path, actual, "freeze")
+    print(f"Locked: {LOCKS / (lock['id'] + '.json')}")
+    if not lock["protected"]:
+        print("Note: the frozen commit is already on a remote-tracking ref; only the branch name is protected.")
+    report_protection(root, lock, False)
+    print(f"SHA-256: {digest}")
+    print("Local integrity only. Check disclosure and the public base separately.")
+
+
+def migrate(root, draft, path, args):
+    """Register a lock for an existing baseline. The baseline itself is never rewritten."""
+    saved = read_record(path)
+    if (saved.get("path") != draft or not isinstance(saved.get("branch"), str)
+            or not isinstance(saved.get("commit"), str) or not OID.fullmatch(saved["commit"])):
+        raise ValueError(f"The baseline does not describe this draft: {path}")
+    lock, created = register_lock(root, draft, path, saved, "migrated")
+    if created:
+        print(f"Locked the existing freeze from its baseline, which is unchanged: {LOCKS / (lock['id'] + '.json')}")
+    else:
+        print("Already frozen and locked.")
+    done = completed(lock)
+    report_protection(root, lock, done)
+    if done:
+        return
+    if args.expect is not None and args.expect != fingerprint(saved):
+        raise ValueError("The baseline differs from the pinned SHA-256")
+    try:
+        integrity(root, draft, saved, None)
+    except ValueError as error:
+        raise ValueError(f"{error}. The lock protects the frozen commit from the baseline; "
+                         "the baseline was not changed") from None
+
+
+def cmd_verify(args):
+    root, draft = locate(args.file)
+    path = baseline_path(root, draft, False)
+    saved = read_record(path)
+    lock = lock_for(path)
+    done = completed(lock)
+    problem = None
+    try:
+        integrity(root, draft, saved, args.expect)
+    except ValueError as error:
+        problem = error
+    active = report_protection(root, lock, done)
+    if problem is not None:
+        if not done:
+            raise problem
+        print(f"Changed since the freeze: {problem}. Expected after publication: the draft records "
+              "the PR, and later work moves the branch.")
+    if not active:
+        sys.stdout.flush()
+        sys.exit("STOP: publication protection is not active")
+
+
+def cmd_check_pin(args):
+    root, draft = locate(args.file)
+    digest = fingerprint(snapshot(root, draft))
+    if not args.expect:
+        raise ValueError("An independent SHA-256 is required")
+    if args.expect != digest:
+        raise ValueError(f"Fingerprint differs from the pinned SHA-256: {digest}")
+    print(f"PASS: checkout and draft match the pinned SHA-256 {digest}")
+
+
+def cmd_locks(args):
+    locks = load_locks()
+    if not locks:
+        print("No publication locks.")
+    for lock in locks:
+        state = "published" if completed(lock) else "active"
+        if lock["implicit"]:
+            state += ", baseline only"
+        print(f"{short(lock['id'])}  {state}  {lock['branch']}  {lock['commit'][:12]}  "
+              f"{lock.get('worktree', '(worktree not recorded)')}")
+
+
+def cmd_guard(args):
+    """Refuse ordinary publication of a locked draft or branch."""
+    active = [lock for lock in load_locks() if not completed(lock)]
+    if not active:
+        return
+    draft_path = Path(os.path.abspath(args.file))
+    names = {str(draft_path), os.path.realpath(draft_path)}
+    keys = {hashlib.sha256(os.fsencode(name)).hexdigest() + ".json" for name in names}
+    content = hashlib.sha256(draft_path.read_bytes()).hexdigest()
+    hits = [lock for lock in active if lock["baseline"] in keys or lock.get("draft_abs") in names
+            or lock.get("draft_sha256") == content]
+    if args.type == "pr" and not git("rev-parse", "--git-dir", check=False).returncode:
+        branch = git("symbolic-ref", "--short", "-q", "HEAD", check=False).stdout.decode().strip()
+        candidates = [lock for lock in active if lock["branch"] == branch]
+        if candidates:
+            here = objects_here([oid for lock in candidates for oid in lock["family"] + [lock["commit"]]])
+            hits += [lock for lock in candidates if here.intersection(lock["family"] + [lock["commit"]])]
+    if hits:
+        sys.exit(f"Refusing: this draft or branch is under a publication lock ({short(hits[0]['id'])}). "
+                 f"Publish it deliberately with: gh-draft publish {args.file}")
+
+
+def cmd_lock_check(args):
+    try:
+        status = lock_check(args.remote, args.url, sys.stdin.read())
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"pre-push: the publication lock check failed ({error}); refusing to push.", file=sys.stderr)
+        status = 1
+    sys.exit(status)
+
+
+def zero(oid):
+    return set(oid) == {"0"}
+
+
+def find_authorization(token):
+    wanted = hashlib.sha256(token.encode()).hexdigest()
+    if not present(AUTHORIZATIONS):
+        return None, None
+    private_dir(AUTHORIZATIONS)
+    for path in sorted(AUTHORIZATIONS.iterdir()):
+        if path.suffix == ".json" and not path.name.startswith("."):
+            record = read_record(path)
+            if hmac.compare_digest(str(record.get("nonce_sha256", "")), wanted):
+                return path, record
+    return None, None
+
+
+def lock_check(remote, url, text):
+    """The pre-push hook's check: 0 to let the push through, 1 to refuse it."""
+    updates = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        fields = line.split()
+        if len(fields) != 4 or not OID.fullmatch(fields[1]) or not OID.fullmatch(fields[3]):
+            raise ValueError("unexpected pre-push input")
+        updates.append(fields)
+    if not updates:
+        return 0
+    active = [lock for lock in load_locks() if not completed(lock)]
+    if not active:
+        return 0
+
+    def known(lock):
+        return lock["family"] + lock["protected"] + [lock["commit"]]
+
+    here = objects_here([oid for lock in active for oid in known(lock)])
+    relevant = [lock for lock in active if here.intersection(known(lock))]
+    if not relevant:
+        return 0
+    for lock in relevant:
+        if lock["implicit"]:
+            lock["protected"], lock["anchors"] = unpublished(lock["commit"])
+        else:
+            lock["anchors"] = ([a for a in lock["anchors"] if a in here]
+                               or [p for p in lock["protected"] if p in here])
+
+    pushed = sorted({fields[1] for fields in updates if not zero(fields[1])})
+    peeled = dict(zip(pushed, batch_check([oid + "^{}" for oid in pushed])))
+    hits, unchecked = [], []
+    for index, (local_ref, local_oid, remote_ref, _) in enumerate(updates):
+        if zero(local_oid):
+            continue  # a deletion publishes nothing
+        target, kind = peeled[local_oid]
+        for lock in relevant:
+            branch_ref = "refs/heads/" + lock["branch"]
+            if branch_ref in (local_ref, remote_ref):
+                hits.append((index, lock))
+            elif kind != "commit":
+                unchecked.append(index)
+            elif any(is_ancestor(anchor, target) for anchor in lock["anchors"]):
+                hits.append((index, lock))
+
+    authorized, authorization = None, None
+    token = os.environ.get(AUTH_ENV)
+    if token:
+        authorization, record = find_authorization(token)
+        local_ref, local_oid, remote_ref, remote_oid = updates[0]
+        if not (record is not None and time.time() < float(record.get("expires", 0))
+                and len(updates) == 1 and local_oid == record.get("commit")
+                and remote_ref == "refs/heads/" + str(record.get("branch")) and zero(remote_oid)
+                and remote == record.get("remote") and url == record.get("url")
+                and record.get("lock") in {lock["id"] for lock in relevant}):
+            print("pre-push: this push does not match its publication authorization "
+                  "(one exact ref, once, before it expires); refusing.", file=sys.stderr)
+            return 1
+        authorized = record["lock"]
+
+    blocking = sorted({(index, lock["id"]) for index, lock in hits if lock["id"] != authorized})
+    if blocking or unchecked:
+        for index in sorted(set(unchecked)):
+            print(f"pre-push: refusing {updates[index][2]}: a publication lock applies to this repository "
+                  "and this is not a commit, so it cannot be checked.", file=sys.stderr)
+        for index, identifier in blocking:
+            print(f"pre-push: refusing {updates[index][2]}: it would publish a branch or commit "
+                  f"under a publication lock ({short(identifier)}).", file=sys.stderr)
+        print("pre-push: nothing was pushed. A locked branch is published only with 'gh-draft publish' "
+              "in its worktree; 'gh-draft locks' lists the locks.", file=sys.stderr)
+        return 1
+    if authorized:
+        try:
+            os.unlink(authorization)
+        except FileNotFoundError:
+            print("pre-push: the publication authorization was already used; refusing.", file=sys.stderr)
+            return 1
+        append_event(authorized, "authorization-used", remote=remote, url=url,
+                     ref=updates[0][2], commit=updates[0][1])
+    return 0
+
+
+def cmd_publish_check(args):
+    """Everything 'gh-draft publish' needs to know, after checking the freeze."""
+    root, draft = locate(args.file)
+    path = baseline_path(root, draft, False)
+    saved = read_record(path)
+    lock = lock_for(path)
+    if lock["implicit"]:
+        raise ValueError("The freeze has no registered publication lock; run 'gh-draft freeze <draft>' once")
+    if completed(lock):
+        raise ValueError("Already published; see 'gh-draft verify <draft>'")
+    if lock["fingerprint"] != fingerprint(saved) or (lock["branch"], lock["commit"]) != (saved["branch"], saved["commit"]):
+        raise ValueError("The lock does not belong to this baseline")
+    actual = snapshot(root, draft)
+    if saved != actual:
+        raise ValueError("Mismatch: " + ", ".join(key for key in actual if saved.get(key) != actual[key]))
+    active, where = guard_status(root)
+    if not active:
+        raise ValueError(f"The pre-push guard is not active ({where})")
+    status, signer, key = (out("log", "-1", "--format=%G?%x1f%GS%x1f%GK", lock["commit"], cwd=root)
+                           .split("\x1f") + ["", ""])[:3]
+    if status not in ("G", "U"):
+        raise ValueError(f"The frozen commit has no good signature (git reports '{status}')")
+    log = events(lock["id"])
+    urls = [e.get("url") for e in log if e.get("event") in ("pr-created", "pr-found") and e.get("url")]
+    fields = dict(
+        lock=lock["id"], branch=lock["branch"], commit=lock["commit"], root=str(root),
+        draft=str(root / draft), fingerprint=fingerprint(saved),
+        subject=out("log", "-1", "--format=%s", lock["commit"], cwd=root),
+        signature=f"good ({status}), {signer or 'unknown signer'}, key {key or 'unknown'}",
+        pushed="yes" if any(e.get("event") == "pushed" for e in log) else "no",
+        pr=urls[-1] if urls else "")
+    for name, value in fields.items():
+        print(f"{name}\t" + str(value).replace("\t", " ").replace("\n", " "))
+
+
+def cmd_authorize(args):
+    lock = registered_lock(args.lock)
+    if completed(lock):
+        raise ValueError("Already published")
+    if (args.branch, args.commit) != (lock["branch"], lock["commit"]):
+        raise ValueError("An authorization names the locked branch and commit")
+    private_dir(AUTHORIZATIONS, create=True)
+    path = AUTHORIZATIONS / f"{lock['id']}.json"
+    if present(path):
+        if time.time() < float(read_record(path).get("expires", 0)):
+            raise ValueError("Another publication of this lock is in progress")
+        os.unlink(path)
+        append_event(lock["id"], "authorization-expired")
+    token = secrets.token_hex(32)
+    write_record(path, dict(lock=lock["id"], remote=args.remote, url=args.url, branch=lock["branch"],
+                            commit=lock["commit"], nonce_sha256=hashlib.sha256(token.encode()).hexdigest(),
+                            created=now(), expires=time.time() + AUTH_TTL, pid=os.getppid()))
+    append_event(lock["id"], "authorized", remote=args.remote, url=args.url,
+                 ref="refs/heads/" + lock["branch"], commit=lock["commit"])
+    print(token)
+
+
+def cmd_revoke(args):
+    if not LOCK_ID.fullmatch(args.lock):
+        raise ValueError("Invalid lock id")
+    try:
+        os.unlink(AUTHORIZATIONS / f"{args.lock}.json")
+    except FileNotFoundError:
+        return
+    append_event(args.lock, "authorization-revoked")
+
+
+def cmd_record(args):
+    lock = registered_lock(args.lock)
+    fields = dict(item.split("=", 1) for item in args.fields)
+    if args.event == "completed" and fields.get("commit") != lock["commit"]:
+        raise ValueError("A completed publication names the locked commit")
+    append_event(lock["id"], args.event, **fields)
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="gh-draft", description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name, handler in (("freeze", cmd_freeze), ("verify", cmd_verify), ("check-pin", cmd_check_pin)):
+        command = commands.add_parser(name)
+        command.add_argument("file", type=Path)
+        command.add_argument("--expect", help="require an independently recorded SHA-256")
+        command.set_defaults(handler=handler)
+    commands.add_parser("locks").set_defaults(handler=cmd_locks)
+    command = commands.add_parser("lock-check")
+    command.add_argument("remote")
+    command.add_argument("url")
+    command.set_defaults(handler=cmd_lock_check)
+    command = commands.add_parser("guard")
+    command.add_argument("file", type=Path)
+    command.add_argument("type")
+    command.set_defaults(handler=cmd_guard)
+    command = commands.add_parser("publish-check")
+    command.add_argument("file", type=Path)
+    command.set_defaults(handler=cmd_publish_check)
+    command = commands.add_parser("authorize")
+    for name in ("lock", "remote", "url", "branch", "commit"):
+        command.add_argument(name)
+    command.set_defaults(handler=cmd_authorize)
+    command = commands.add_parser("revoke")
+    command.add_argument("lock")
+    command.set_defaults(handler=cmd_revoke)
+    command = commands.add_parser("record")
+    command.add_argument("lock")
+    command.add_argument("event", choices=EVENTS)
+    command.add_argument("fields", nargs="*")
+    command.set_defaults(handler=cmd_record)
+    args = parser.parse_args()
+    args.handler(args)
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    try:
+        main()
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        sys.stdout.flush()
+        sys.exit(f"STOP: {error}")
+PY_LOCK
+
+lock_py() { python3 -I -c "$GH_DRAFT_LOCK_PY" "$@"; }
+
+# Local-only commands exit before gh discovery, publication and write-back.
+case "${1:-}" in
+    freeze|verify|locks|lock-check) exec python3 -I -c "$GH_DRAFT_LOCK_PY" "$@" ;;
+esac
+
 # --- option parsing ---------------------------------------------------------
 
 OPT_REPO=""
@@ -990,9 +2006,14 @@ BODY_ONLY=false
 FORCE=false
 DEST=""
 NUMBER=""
+PUBLISH_MODE=false
+OPT_REMOTE=""
 
 if [[ "${1:-}" == "get" ]]; then
     GET_MODE=true
+    shift
+elif [[ "${1:-}" == "publish" ]]; then
+    PUBLISH_MODE=true
     shift
 fi
 
@@ -1012,6 +2033,7 @@ while [[ $# -gt 0 ]]; do
         --no-template-check) TEMPLATE_CHECK=false; shift ;;
         --no-keyword-check)  KEYWORD_CHECK=false; shift ;;
         --strip-section) [[ $# -ge 2 ]] || die "$1 requires an argument"; STRIP_SECTIONS+=("$2"); shift 2 ;;
+        --remote)        [[ $# -ge 2 ]] || die "$1 requires an argument"; OPT_REMOTE="$2"; shift 2 ;;
         -h|--help)       usage; exit 0 ;;
         --)              shift; POSITIONAL+=("$@"); break ;;
         -)               POSITIONAL+=("$1"); shift ;;
@@ -1021,6 +2043,14 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$OPT_TYPE" in ""|issue|pr) ;; *) die "--type must be 'issue' or 'pr'" ;; esac
+if [[ "$PUBLISH_MODE" == true ]]; then
+    # Publication is confirmed on the terminal, every time.
+    [[ "$ASSUME_YES" != true ]] || die "gh-draft publish asks on the terminal; --yes is not accepted"
+    [[ "$DELETE_DRAFT" != true ]] || die "gh-draft publish keeps the draft; --delete is not accepted"
+    [[ "$ALLOW_DONE" != true ]] || die "gh-draft publish does not act on a draft marked filing: done"
+elif [[ -n "$OPT_REMOTE" ]]; then
+    die "--remote is only valid with 'gh-draft publish'"
+fi
 command -v gh >/dev/null 2>&1 || die "gh is required"
 
 if [[ "$GET_MODE" == true ]]; then
@@ -1104,6 +2134,12 @@ fi
 MODE="create"
 [[ -n "$NUMBER" ]] && MODE="update"
 
+# A draft or branch under a publication lock is published by 'gh-draft
+# publish' alone. The check fails closed: an unreadable lock store refuses.
+if [[ "$PUBLISH_MODE" != true ]]; then
+    lock_py guard "$DRAFT" "$TYPE" || exit 3
+fi
+
 REPO="$OPT_REPO"
 if [[ -z "$REPO" ]]; then REPO=$(fm_token repo); fi
 if [[ -z "$REPO" ]]; then
@@ -1169,7 +2205,9 @@ fi
 template_check
 keyword_check
 
-if [[ "$MODE" == "update" ]]; then
+if [[ "$PUBLISH_MODE" == true ]]; then
+    publish_pr
+elif [[ "$MODE" == "update" ]]; then
     run_update
 elif [[ "$TYPE" == "pr" ]]; then
     create_pr
