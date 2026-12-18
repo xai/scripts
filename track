@@ -1,144 +1,261 @@
 #!/bin/bash
-# Usage: track <project> <package>
-
-usage() {
-	echo "Usage: track <project> <package>"
-	exit 1
-}
-
-current() {
-	hamster current
-}
-
-stoptrack() {
-	hamster stop
-}
-
-list() {
-	hamster list
-}
-
-export_activities() {
-	hamster export tsv | egrep '[[:digit:]]{4}-[[:digit:]]{2}-[[:digit:]]{2}' | tr -d '\r' | tr '\t' ';'
-}
-
-track() {
-	project="$1"
-	package="$2"
-	if [ -n "$4" ]; then
-		start_time="$3"
-		stop_time="$4"
-		if [ -n "$package" ]; then
-			package="#$package"
-		fi
-		echo hamster add "$project" "$package" "$start_time - $stop_time"
-		hamster add "$project", "$package" "$start_time - $stop_time"
-	elif [ -n "$3" ]; then
-		start_time="$3"
-		echo hamster add "$project" "$package" "$start_time"
-		hamster add "$project", "$package" "$start_time"
-	else
-		echo hamster start "$project" "$package"
-		hamster start "$project", "$package"
-	fi
-}
+# track: start, backfill and inspect hamster time-tracking entries.
+#
+# A project is a hamster activity. A package is booked as a #tag when
+# ~/.projects/<project> lists the project's packages (one per line, matched
+# case-insensitively), and as the entry's description when there is no such
+# list or it is empty.
+#
+# Every time is turned into 'YYYY-MM-DD hh:mm' before it reaches hamster:
+# hamster reads a bare hh:mm as that time on today's calendar date, so after
+# midnight '20:25' means tonight, and '23:00 - 00:30' ends before it starts.
 
 PROJECTSDIR="$HOME/.projects"
 
-if [ ! -d "$PROJECTSDIR" ]; then
-	echo "No projects directory found at $PROJECTSDIR"
+usage() {
+	cat <<'EOF'
+Usage: track [-n] [--new] <project> [package] [start [end]]
+       track stop | list | current | export | resume | fill-gaps | help
+
+  track st imp                       start now, package matched in ~/.projects/st
+  track sovereigntheia "2026-12-16 20:25"
+                                     start at an earlier time; it keeps running
+  track infrastructure "" 14:00 15:30
+                                     book a finished entry
+
+  project    a hamster activity, matched case-insensitively
+  package    optional; give "" to skip it before a time
+  start/end  'YYYY-MM-DD hh:mm', 'hh:mm' (today) or '-minutes' (that long ago).
+             A time that is still to come is refused: after midnight, give
+             yesterday's date.
+
+  -n, --dry-run  print the hamster command instead of running it
+  --new          allow an activity hamster does not know yet (otherwise a
+                 typo would create a new activity)
+
+  stop       stop the running entry
+  list       today's entries
+  current    the running entry
+  export     today's entries, one ;-separated line each
+  resume     restart today's last entry where it ended
+  fill-gaps  walk today's entries and fill each gap with the entry before or after
+EOF
+}
+
+die() {
+	echo "track: $*" >&2
 	exit 1
-fi
+}
 
-if [ -z "$1" ]; then
-	usage
-fi
+now_stamp() {
+	date '+%Y-%m-%d %H:%M'
+}
 
-if [ "$1" = "stop" ]; then
-	echo "Stopping: $(current)"
-	stoptrack
-	exit 0
-elif [ "$1" = "list" ]; then
-	list
-	exit 0
-elif [ "$1" = "current" ]; then
-	current
-	exit 0
-elif [ "$1" = "resume" ]; then
-	current="$(current)"
-	if [ "$current" != "No activity" ]; then
-		echo "No activity to resume"
-		exit 1
-	fi
-	lastactivity="$(export_activities | tail -n1)"
-	echo "Resuming: $lastactivity"
-	project="$(echo "$lastactivity" | cut -d';' -f1)"
-	package="$(echo "$lastactivity" | cut -d';' -f7)"
-	starttime="$(echo "$lastactivity" | cut -d';' -f3)"
-	
-	if [ -n "$package" ] && [ "${package:0:1}" != "#" ]; then
-		package="#$package"
-	fi
+is_time() {
+	[[ $1 =~ ^-[0-9]+$ || $1 =~ ^[0-9]{1,2}:[0-9]{2}$ ||
+		$1 =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}\ [0-9]{1,2}:[0-9]{2}$ ]]
+}
 
-	track "$project" "$package" "$starttime"
-elif [ "$1" = "fill-gaps" ]; then
-	start_time=""
-	stop_time=""
-	prev=""
-	export_activities | cat -n
-	echo
-	let i=1
-	export_activities | while read -r line; do
-		if [ -n "$stop_time" ]; then
-			start_time="$(echo "$line" | cut -d';' -f2)"
-			if [ "$start_time" != "$stop_time" ]; then
-				echo "< $prev"
-				echo "> $line"
-				echo -e "\nGap from $stop_time to $start_time ($i) "
-				read response < /dev/tty
-				if [ $response = "1" -o $response = "l" ];
-				then
-					echo "Filling with previous ..."
-					project="$(echo "$prev" | cut -d';' -f1)"
-					package="$(echo "$prev" | cut -d';' -f7)"
-					track "$project" "$package" "$stop_time" "$start_time"
-				elif [ $response = "2" -o $response = "r" ];
-				then
-					echo "Filling with next"
-					project="$(echo "$line" | cut -d';' -f1)"
-					package="$(echo "$line" | cut -d';' -f7)"
-					track "$project" "$package" "$stop_time" "$start_time"
-				else
-					echo "Skipping"
-				fi
-				echo
-			fi
-		fi
-		stop_time="$(echo "$line" | cut -d';' -f3)"
-		prev="$line"
-		let i++
-	done
-
-elif [ "$1" = "export" ]; then
-	export_activities
-	exit 0
-else
-	project="$(echo "$1" | tr '[:upper:]' '[:lower:]')"
-	package="$2"
-
-	if [ -n "$package" ] && [ -f $PROJECTSDIR/$project ]; then
-		package="#$(grep -i "$package" "$PROJECTSDIR/$project")"
-		if [ "$package" == "#" ]; then
-			package=""
-		fi
-	fi
-
-	if [ -n "$3" ]; then
-		starttime="$3"
-		track "$project" "$package" "$starttime"
+# Print TIME as 'YYYY-MM-DD hh:mm', refusing one that is still to come.
+to_stamp() {
+	local t="$1" s
+	is_time "$t" || die "not a time: '$t' (use 'YYYY-MM-DD hh:mm', 'hh:mm' or '-minutes')"
+	if [[ $t == -* ]]; then
+		s=$(date -d "${t#-} minutes ago" '+%Y-%m-%d %H:%M')
 	else
-		track "$project" "$package"
+		s=$(date -d "$t" '+%Y-%m-%d %H:%M' 2>/dev/null) || die "not a valid time: '$t'"
+	fi
+	if [[ $s > $(now_stamp) ]]; then
+		if [[ $t =~ ^[0-9]{1,2}:[0-9]{2}$ ]]; then
+			die "$t today is still to come; for yesterday give '$(date -d yesterday +%F) $t'"
+		fi
+		die "$t is still to come"
+	fi
+	printf '%s\n' "$s"
+}
+
+# Print the activity as hamster knows it (its spelling, plus @category if it
+# has one). An unknown name is refused unless --new was given.
+resolve_activity() {
+	local want="${1,,}" line name
+	while IFS= read -r line; do
+		name="${line%@*}"
+		if [ "${name,,}" = "$want" ]; then
+			if [ -n "${line##*@}" ]; then
+				printf '%s\n' "$line"
+			else
+				printf '%s\n' "$name"
+			fi
+			return 0
+		fi
+	done < <(hamster activities)
+
+	if [ "$NEW" = 1 ]; then
+		[[ $1 =~ ^[^-,@#][^,@#]*$ ]] || die "not usable as an activity name: '$1'"
+		printf '%s\n' "$1"
+		return 0
+	fi
+	local similar
+	similar=$(hamster activities | sed 's/@[^@]*$//' | grep -i -F -- "${1:0:4}" | paste -sd ' ' -)
+	die "hamster has no activity '$1'${similar:+ (similar: $similar)}; --new creates it"
+}
+
+# Print hamster's fact string: activity[, description][, #tag ...].
+fact_string() {
+	local activity="$1" description="$2" tags="$3" fact
+	fact="$activity"
+	[ -n "$description" ] && fact+=", $description"
+	[ -n "$tags" ] && fact+=", $tags"
+	printf '%s\n' "$fact"
+}
+
+# book FACT START [END]: add an entry; without END it keeps running.
+book() {
+	local range="$2"
+	[ -n "$3" ] && range="$2 - $3"
+	printf "hamster add '%s' '%s'\n" "$1" "$range"
+	[ "$DRY_RUN" = 1 ] && return 0
+	hamster add "$1" "$range"
+}
+
+# Today's entries (hamster's day, which starts at 05:00), fields separated
+# by \x1f, since read collapses empty fields between tabs:
+# activity, start, end, minutes, category, description, tags.
+entries_today() {
+	hamster export tsv | grep -E '[[:digit:]]{4}-[[:digit:]]{2}-[[:digit:]]{2}' |
+		tr -d '\r' | tr '\t' '\037'
+}
+
+# Print the fact string that repeats an exported entry.
+fact_of_entry() {
+	local activity start end minutes category description tags
+	IFS=$'\037' read -r activity start end minutes category description tags <<<"$1"
+	activity=$(resolve_activity "$activity") || exit 1
+	[ -n "$tags" ] && tags="#${tags//, / #}"
+	fact_string "$activity" "$description" "$tags"
+}
+
+field() {
+	cut -d $'\037' -f "$2" <<<"$1"
+}
+
+resume() {
+	local current last fact
+	current=$(hamster current)
+	[ "$current" = "No activity" ] || die "already tracking: $current"
+	last=$(entries_today | tail -n1)
+	[ -n "$last" ] || die "nothing tracked today to resume"
+	fact=$(fact_of_entry "$last") || exit 1
+	echo "Resuming: $fact"
+	book "$fact" "$(field "$last" 3)"
+}
+
+fill_gaps() {
+	local entries prev next gap_start gap_end answer fact i
+	mapfile -t entries < <(entries_today)
+	export_entries | cat -n
+	echo
+	for ((i = 1; i < ${#entries[@]}; i++)); do
+		prev="${entries[i - 1]}"
+		next="${entries[i]}"
+		gap_start=$(field "$prev" 3)
+		gap_end=$(field "$next" 2)
+		[[ -n $gap_start && $gap_start < $gap_end ]] || continue
+		echo "< ${prev//$'\037'/;}"
+		echo "> ${next//$'\037'/;}"
+		read -r -p "Gap from $gap_start to $gap_end ($i): fill with [p]revious, [n]ext, Enter skips: " answer </dev/tty
+		case "$answer" in
+		p | l | 1) fact=$(fact_of_entry "$prev") || exit 1 ;;
+		n | r | 2) fact=$(fact_of_entry "$next") || exit 1 ;;
+		*)
+			echo "Skipping"
+			echo
+			continue
+			;;
+		esac
+		book "$fact" "$gap_start" "$gap_end"
+		echo
+	done
+}
+
+export_entries() {
+	entries_today | tr '\037' ';'
+}
+
+# Book <project> [package] [start [end]].
+track() {
+	local project="$1" package="" start="" end="" activity tags="" description="" fact lines
+
+	if is_time "$2"; then
+		start="$2"
+		end="$3"
+		[ $# -le 3 ] || die "too many arguments"
+	else
+		package="$2"
+		start="$3"
+		end="$4"
+		[ $# -le 4 ] || die "too many arguments"
 	fi
 
-fi
+	activity=$(resolve_activity "$project") || exit 1
 
+	if [ -n "$package" ]; then
+		local file="$PROJECTSDIR/${project,,}"
+		if [ -f "$file" ] && grep -q '[^[:space:]]' "$file"; then
+			lines=$(grep -i -F -- "$package" "$file" | tr -d '\r' | awk 'NF { print $1 }')
+			[ -n "$lines" ] || die "no package matching '$package' in $file"
+			[ "$(wc -l <<<"$lines")" -eq 1 ] ||
+				die "'$package' matches several packages in $file: $(tr '\n' ' ' <<<"$lines")"
+			tags="#$lines"
+		else
+			description="$package"
+		fi
+	fi
+
+	if [ -n "$start" ]; then
+		start=$(to_stamp "$start") || exit 1
+	else
+		start=$(now_stamp)
+	fi
+	if [ -n "$end" ]; then
+		end=$(to_stamp "$end") || exit 1
+		[[ $end > $start ]] || die "the end ($end) is not after the start ($start)"
+	fi
+
+	fact=$(fact_string "$activity" "$description" "$tags")
+	book "$fact" "$start" "$end"
+}
+
+DRY_RUN=0
+NEW=0
+args=()
+for arg in "$@"; do
+	case "$arg" in
+	-h | --help) usage; exit 0 ;;
+	-n | --dry-run) DRY_RUN=1 ;;
+	--new) NEW=1 ;;
+	-[0-9]*) args+=("$arg") ;;
+	-*) die "unknown option: $arg (see track --help)" ;;
+	*) args+=("$arg") ;;
+	esac
+done
+set -- "${args[@]}"
+
+[ $# -gt 0 ] || { usage >&2; exit 1; }
+
+case "$1" in
+help) usage ;;
+stop)
+	echo "Stopping: $(hamster current)"
+	[ "$DRY_RUN" = 1 ] || hamster stop
+	;;
+list) hamster list ;;
+current) hamster current ;;
+export) export_entries ;;
+resume) resume ;;
+fill-gaps) fill_gaps ;;
+*)
+	[ -n "$1" ] || die "no project given"
+	track "$@"
+	;;
+esac
