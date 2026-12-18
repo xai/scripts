@@ -3,6 +3,7 @@ Just a collection of various scripts.
 
 ## Available scripts
 - [add_mail_account](add_mail_account) - Interactively add an mbsync account, create the maildir tree, and update channel groups.
+- [archive-reviews](archive-reviews) - Move the current project's `./.reviews` contents into `~/.reviews/<absolute project path>/<YYYY-mm-dd>/`, renaming on name clashes instead of overwriting. `-n` for a dry run, `-d` for another date, `-s` for another source directory; `ARCHIVE_ROOT` changes the archive root.
 - [check-ports](check-ports) - Record listening ports with lsof and alert if the set changes (optionally via mail).
 - [clip-path](clip-path) - Copy the absolute path of a file to the X clipboard and echo it.
 - [create-sentdirs.sh](create-sentdirs.sh) - Emit mkdir commands for monthly Sent folders based on ~/.mbsyncrc paths.

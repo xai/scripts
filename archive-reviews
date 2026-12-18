@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+#
+# archive-reviews - move the current project's ./.reviews contents into a
+# date-stamped, path-mirrored archive under ~/.reviews/.
+#
+# Example: run in /home/xai/Git/foo on 2026-08-27
+#   ./.reviews/*  ->  ~/.reviews/home/xai/Git/foo/2026-08-27/
+#
+set -euo pipefail
+
+usage() {
+	cat <<'EOF'
+Usage: archive-reviews [-n] [-d DATE] [-s SRC]
+
+Moves everything from the local reviews directory into
+  $ARCHIVE_ROOT/<absolute/path/to/project>/<YYYY-mm-dd>/
+
+Options:
+  -n        Dry run: print what would happen, change nothing.
+  -d DATE   Use DATE (YYYY-mm-dd) instead of today.
+  -s SRC    Source directory (default: ./.reviews).
+  -h        Show this help.
+
+Environment:
+  ARCHIVE_ROOT   Archive root (default: $HOME/.reviews).
+EOF
+}
+
+dry_run=0
+date_stamp=$(date +%F)
+src=".reviews"
+
+while getopts ":nd:s:h" opt; do
+	case "$opt" in
+	n) dry_run=1 ;;
+	d) date_stamp="$OPTARG" ;;
+	s) src="$OPTARG" ;;
+	h)
+		usage
+		exit 0
+		;;
+	*)
+		usage >&2
+		exit 2
+		;;
+	esac
+done
+shift $((OPTIND - 1))
+
+if [[ $# -gt 0 ]]; then
+	usage >&2
+	exit 2
+fi
+
+if [[ ! $date_stamp =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+	echo "archive-reviews: invalid date '$date_stamp' (expected YYYY-mm-dd)" >&2
+	exit 2
+fi
+
+archive_root="${ARCHIVE_ROOT:-$HOME/.reviews}"
+
+if [[ ! -d $src ]]; then
+	echo "archive-reviews: no such directory: $src" >&2
+	exit 1
+fi
+
+src_abs=$(cd -- "$src" && pwd -P)
+project_dir=$(dirname -- "$src_abs")
+
+# Never archive the archive itself.
+archive_root_abs=$archive_root
+if [[ -d $archive_root ]]; then
+	archive_root_abs=$(cd -- "$archive_root" && pwd -P)
+fi
+if [[ $src_abs == "$archive_root_abs" || $src_abs == "$archive_root_abs"/* ]]; then
+	echo "archive-reviews: refusing to archive $src_abs into itself" >&2
+	exit 1
+fi
+
+# Mirror the absolute project path under the archive root: /a/b -> <root>/a/b
+dest="$archive_root_abs/${project_dir#/}/$date_stamp"
+
+# Collect top-level entries, including dotfiles, excluding . and ..
+shopt -s dotglob nullglob
+entries=("$src_abs"/*)
+shopt -u dotglob nullglob
+
+if [[ ${#entries[@]} -eq 0 ]]; then
+	echo "archive-reviews: $src_abs is empty, nothing to do"
+	exit 0
+fi
+
+run() {
+	if [[ $dry_run -eq 1 ]]; then
+		printf '[dry-run] %s\n' "$*"
+	else
+		"$@"
+	fi
+}
+
+run mkdir -p -- "$dest"
+
+# Pick a non-colliding name inside $dest.
+target_for() {
+	local name=$1
+	local base=$name ext="" candidate n=1
+	if [[ -f "$src_abs/$name" && $name == ?*.* ]]; then
+		base=${name%.*}
+		ext=.${name##*.}
+	fi
+	candidate="$dest/$name"
+	while [[ -e $candidate ]]; do
+		candidate="$dest/${base}-${n}${ext}"
+		n=$((n + 1))
+	done
+	printf '%s' "$candidate"
+}
+
+moved=0
+for entry in "${entries[@]}"; do
+	name=${entry##*/}
+	target=$(target_for "$name")
+	run mv -- "$entry" "$target"
+	printf '%s -> %s\n' "$src/$name" "$target"
+	moved=$((moved + 1))
+done
+
+echo "archive-reviews: archived $moved entr$([[ $moved -eq 1 ]] && echo y || echo ies) to $dest"
