@@ -16,6 +16,10 @@ exists, so there is no unlocked state that could be forgotten.
 ```sh
 # In the worktree of a clean, signed branch whose PR draft is ignored (.prs/):
 gh-draft freeze .prs/<name>.md           # baseline + lock; prints the SHA-256 to keep elsewhere
+gh-draft refreeze -n .prs/<name>.md      # after editing only the draft: what would change
+gh-draft refreeze .prs/<name>.md         # accept the edited draft; the lock stays in place
+gh-draft refreeze -n .prs/<name>.md      # after re-signing the commits: the pairs, and commands to compare them
+gh-draft refreeze .prs/<name>.md         # accept the re-signed commits; a new lock replaces the old one
 gh-draft verify .prs/<name>.md           # read-only: integrity, lock and hook status
 gh-draft verify .prs/<name>.md --expect <SHA-256>
 gh-draft locks                           # every lock, with its state and worktree
@@ -30,8 +34,8 @@ that Git runs for this repository checks locks.
 ## What each piece does
 
 **`gh-draft freeze`** writes the integrity baseline as before
-(`~/.local/state/gh-draft/freezes/<sha256 of the draft path>.json`, never
-replaced). It also writes a lock, `~/.local/state/gh-draft/locks/<id>.json`,
+(`~/.local/state/gh-draft/freezes/<sha256 of the draft path>.json`, replaced
+only by `refreeze`). It also writes a lock, `~/.local/state/gh-draft/locks/<id>.json`,
 identified by:
 
 - the repository's root commits, which are the same in every clone, worktree and fork,
@@ -45,6 +49,72 @@ already locked. Running `freeze` on a draft frozen before locks existed
 registers its lock from the *existing* baseline, leaving the baseline as it is.
 If the checkout has changed since, the lock is still registered (from the
 baseline's commit), and the mismatch is reported and not accepted.
+
+**`gh-draft refreeze`** accepts an edited draft into an active freeze
+without releasing the lock. It requires a registered lock that is not yet
+published and no publication in progress. It refuses unless the draft is the
+only difference from the baseline: HEAD, the branch, tracked files and other
+ignored or untracked files must all still match. It shows the old and new
+draft SHA-256 and fingerprints, then asks on the terminal (`/dev/tty`) for the
+first 12 characters of the new fingerprint. There is no `--yes`, and with no
+terminal it refuses. `--expect` additionally pins the new fingerprint, and
+`-n` stops before the prompt.
+
+After a second check of the checkout it:
+
+1. copies the old baseline and lock to
+   `archive/<date>/<time>-freeze-<key>.json` and `…-lock-<id>.json`;
+2. replaces the lock in place with one rename. The lock keeps its id, since
+   the id depends only on the root commits, branch and commit. It gets the new
+   fingerprint and draft SHA-256, and a `refrozen` entry naming both
+   fingerprints and the archive copies;
+3. appends a `refrozen` event to `publications/<id>.jsonl`;
+4. replaces the baseline in place with one rename.
+
+Neither file is ever missing, and the pre-push check reads only the lock's
+branch and commits, which do not change, so pushes stay refused throughout.
+Between steps 2 and 4, `verify` and `publish` fail because the baseline and
+the lock disagree. Running `refreeze` again finishes the replacement without
+archiving twice. Only one refreeze runs at a time.
+
+**Re-signed commits.** `refreeze` also accepts a HEAD that re-signs the frozen
+commits, for example after `git rebase --exec 'git commit --amend --no-edit -S'`
+onto the same base. It pairs each unpublished commit of the branch with one of
+the frozen commits, and each pair must be the same commit object once the
+`gpgsig` header and the committer timestamp are left out: the same tree,
+parents (or their re-signed counterparts), author, committer identity and
+message. The number of unpublished commits must match, the trees of both tips
+must be the same, and the new tip needs a good signature. The draft may change
+at the same time. Anything else, such as a rebase onto a new base or an edited
+commit, is refused; see the recovery steps below.
+
+It lists the pairs, the old and new signature, and read-only commands to check
+the re-sign yourself, run in the worktree:
+
+```sh
+git range-diff <old base>..<old> <new base>..<new>            # '=' per commit: the same patch
+git diff <old> <new>                                          # no output: the same files
+diff <(git cat-file commit <old>) <(git cat-file commit <new>) # only committer date and gpgsig
+git log --show-signature -1 <new>
+```
+
+Each base is the parent of that side's lowest unpublished commit, so after a
+rebase onto a new base the range-diff compares the branch's own patches. Every
+refusal where HEAD moved prints the same commands, whatever else changed. After
+the same confirmation as above, it:
+
+1. copies the old baseline and lock to the archive;
+2. writes a new lock, `locks/<new id>.json`, since the id names the commit. It
+   protects the new commits and keeps the old lock's protected commits and
+   anchors, so the unsigned copies stay locked too. It records `resigned_from`
+   and a `resigned` entry with the commit pairs and the archive copies;
+3. appends a `resigned` event to both locks' `publications/<id>.jsonl`;
+4. replaces the baseline in place with one rename;
+5. removes the old lock.
+
+Between steps 2 and 5 two locks claim the baseline and `verify` and `publish`
+fail, but the branch stays locked. Running `refreeze` again with the same
+checkout and draft finishes the steps without asking again.
 
 **The global pre-push hook** (`~/.config/git/hooks/pre-push`, from nix-home's
 `dotfiles/git/hooks/pre-push`) runs `gh-draft lock-check` whenever the lock
@@ -108,8 +178,9 @@ All private to the user (directories 0700, files 0600), outside every repository
 
 | path under `~/.local/state/gh-draft/` | written by | changed later |
 |---|---|---|
-| `freezes/<key>.json` | `freeze` | never |
-| `locks/<id>.json` | `freeze` | never |
+| `freezes/<key>.json` | `freeze` | only by `refreeze`, replaced in place |
+| `locks/<id>.json` | `freeze`, `refreeze` of re-signed commits | only by `refreeze`: replaced in place, or removed after a re-sign |
+| `archive/<date>/*.json` | `refreeze` | never |
 | `publications/<id>.jsonl` | `publish`, the hook | appended only |
 | `authorizations/<id>.json` | `publish` | removed when used, revoked or expired |
 
@@ -143,8 +214,12 @@ Nothing reaches GitHub. It takes about ten seconds.
   damaged file out of `~/.local/state/gh-draft/`.
 - **"gh-draft … was not found":** restore the scripts checkout, or put
   `gh-draft` on `PATH`.
-- **Reworking a frozen branch before publication** (amend, rebase, new
-  commits): locks are never replaced, and `freeze` refuses a second lock for
+- **Editing only the draft before publication:** `gh-draft refreeze
+  <draft>`. An interrupted refreeze leaves `verify` failing; run it again.
+- **Re-signing the frozen commits** (same content, new signatures):
+  `gh-draft refreeze -n <draft>`, then `gh-draft refreeze <draft>`.
+- **Reworking a frozen branch before publication** (amend, rebase onto a new
+  base, new commits): `refreeze` refuses this, locks are not re-created, and `freeze` refuses a second lock for
   the branch. Releasing the old freeze is a deliberate manual step. `gh-draft
   locks` gives the lock id, and the lock file names its baseline. Move both
   files to an archive directory outside `~/.local/state/gh-draft/`, then

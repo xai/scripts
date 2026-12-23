@@ -340,6 +340,215 @@ expect_fail "as does the branch" git -C "$D" push origin fix/drifted
 expect_ok "gh-draft locks lists every lock" gh-draft locks
 expect_out "with branch and state" "active +fix/drifted"
 
+echo "# refreeze"
+new_frozen refreeze
+R="$T/proj/fix/refreeze"
+( cd "$R" && gh-draft freeze .prs/refreeze.md ) > /dev/null
+R_BASELINE=$(grep -l '"fix/refreeze"' "$STATE"/freezes/*.json)
+R_LOCK=$(grep -l '"fix/refreeze"' "$STATE"/locks/*.json)
+R_ID=$(basename "$R_LOCK" .json)
+R_COMMIT=$(git -C "$R" rev-parse HEAD)
+R_BASELINE_SHA=$(sha_of "$R_BASELINE")
+R_LOCK_SHA=$(sha_of "$R_LOCK")
+unchanged() { test "$(sha_of "$R_BASELINE") $(sha_of "$R_LOCK")" == "$R_BASELINE_SHA $R_LOCK_SHA"; }
+refreeze() { bash -c "cd '$R' && $*"; }
+expect_ok "refreeze of an unchanged draft succeeds" refreeze gh-draft refreeze .prs/refreeze.md
+expect_out "and changes nothing" "Nothing to refreeze"
+echo "Edited description." >> "$R/.prs/refreeze.md"
+expect_ok "a dry run shows the change" refreeze gh-draft refreeze -n .prs/refreeze.md
+expect_out "and that the lock stays" "Lock: [0-9a-f]{12}, stays active throughout"
+NEW_FP=$(sed -n 's/^New fingerprint: //p' "$OUT")
+check "and changes nothing" unchanged
+expect_fail "without a terminal it refuses" refreeze "setsid -w gh-draft refreeze .prs/refreeze.md < /dev/null"
+expect_out "saying so" "there is none"
+expect_fail "a wrong confirmation refuses" refreeze "python3 '$T/tty-run' yes '' gh-draft refreeze .prs/refreeze.md"
+expect_fail "a wrong --expect refuses" refreeze gh-draft refreeze -n .prs/refreeze.md --expect "$(printf '0%.0s' {1..64})"
+echo x >> "$R/refreeze.txt"
+expect_fail "a tracked change is refused" refreeze gh-draft refreeze -n .prs/refreeze.md
+expect_out "as such" "Staged, unstaged or untracked changes"
+git -C "$R" checkout -q refreeze.txt
+mkdir -p "$R/build" && echo out > "$R/build/out"
+expect_fail "another ignored file is refused" refreeze gh-draft refreeze -n .prs/refreeze.md
+expect_out "as such" "also changed: extras"
+rm -r "$R/build"
+git -C "$R" commit -q --allow-empty -m "fix: refreeze, more"
+expect_fail "a new commit is refused" refreeze gh-draft refreeze -n .prs/refreeze.md
+expect_out "as such" "2 unpublished commit\\(s\\) where the freeze had 1"
+git -C "$R" reset -q --hard "$R_COMMIT"
+git -C "$R" checkout -q -b fix/refreeze-other
+expect_fail "another branch is refused" refreeze gh-draft refreeze -n .prs/refreeze.md
+expect_out "as such" "also changed: branch"
+git -C "$R" checkout -q fix/refreeze && git -C "$R" branch -q -D fix/refreeze-other
+lock_py authorize "$R_ID" origin "$T/remote.git" fix/refreeze "$R_COMMIT" > /dev/null
+expect_fail "a publication in progress is refused" refreeze gh-draft refreeze -n .prs/refreeze.md
+expect_out "as such" "in progress"
+lock_py revoke "$R_ID"
+check "every refusal left the baseline and the lock alone" unchanged
+expect_ok "a confirmed refreeze succeeds" refreeze "python3 '$T/tty-run' '${NEW_FP:0:12}' '' gh-draft refreeze .prs/refreeze.md"
+expect_out "and passes the integrity check" "PASS: branch, commit, checkout, ignored draft and extras match"
+expect_out "with the lock active" "Publication lock: active \\(lock ${R_ID:0:12}"
+check "the baseline and the lock keep their paths and permissions" bash -c \
+    "[[ \$(stat -c %a '$R_BASELINE') == 600 && \$(stat -c %a '$R_LOCK') == 600 ]]"
+check "the baseline holds the new state" test "$(sha_of "$R_BASELINE")" != "$R_BASELINE_SHA"
+check "the lock names the new fingerprint" grep -q "\"fingerprint\": \"$NEW_FP\"" "$R_LOCK"
+check "the old baseline and lock are archived byte for byte" bash -c \
+    "[[ \$(sha256sum $STATE/archive/*/*-freeze-*.json | cut -d' ' -f1) == $R_BASELINE_SHA &&
+        \$(sha256sum $STATE/archive/*/*-lock-*.json | cut -d' ' -f1) == $R_LOCK_SHA ]]"
+check "the audit log records it" grep -q '"event": "refrozen"' "$STATE/publications/$R_ID.jsonl"
+expect_ok "verify passes" refreeze gh-draft verify .prs/refreeze.md --expect "$NEW_FP"
+expect_fail "the branch is still refused" git -C "$R" push origin fix/refreeze
+# Interrupted after replacing the lock, before replacing the baseline.
+cp "$R_BASELINE" "$T/refreeze-baseline"
+echo "Second edit." >> "$R/.prs/refreeze.md"
+expect_ok "a second dry run" refreeze gh-draft refreeze -n .prs/refreeze.md
+NEW_FP2=$(sed -n 's/^New fingerprint: //p' "$OUT")
+expect_ok "a second refreeze" refreeze "python3 '$T/tty-run' '${NEW_FP2:0:12}' '' gh-draft refreeze .prs/refreeze.md"
+install -m 600 "$T/refreeze-baseline" "$R_BASELINE"
+expect_fail "half done, verify fails" refreeze gh-draft verify .prs/refreeze.md
+expect_fail "and the branch stays refused" git -C "$R" push origin fix/refreeze
+expect_ok "a rerun finishes it" refreeze "python3 '$T/tty-run' '${NEW_FP2:0:12}' '' gh-draft refreeze .prs/refreeze.md"
+expect_out "as a resume" "Resuming"
+expect_ok "then verify passes" refreeze gh-draft verify .prs/refreeze.md --expect "$NEW_FP2"
+check "without archiving twice" test "$(ls "$STATE"/archive/*/*-freeze-*.json | wc -l)" -eq 2
+expect_ok "publish accepts the refrozen freeze" refreeze gh-draft publish -n .prs/refreeze.md
+cp "$R/.prs/refreeze.md" "$T/refrozen-copy.md"
+expect_fail "plain gh-draft refuses a copy of the refrozen draft" gh-draft "$T/refrozen-copy.md"
+expect_out "as locked" "under a publication lock"
+lock_py record "$R_ID" completed commit="$R_COMMIT"
+echo "Third edit." >> "$R/.prs/refreeze.md"
+expect_fail "a published freeze is not refrozen" refreeze gh-draft refreeze -n .prs/refreeze.md
+expect_out "as such" "Already published"
+
+echo "# refreeze of re-signed commits"
+# Two unsigned commits, frozen, then re-signed in place on the same base.
+G="$T/proj/fix/resign"
+git -C "$T/proj" worktree add -q --no-track -b fix/resign "$G" origin/main
+(
+    cd "$G"
+    echo a > resign-a.txt && git add resign-a.txt && git -c commit.gpgsign=false commit -qm "fix: resign, a"
+    echo b > resign-b.txt && git add resign-b.txt && git -c commit.gpgsign=false commit -qm "fix: resign, b"
+    mkdir .prs && printf -- '---\ntitle: "fix: resign"\n---\nBody.\n' > .prs/resign.md
+    gh-draft freeze .prs/resign.md > /dev/null
+)
+G_BASELINE=$(grep -l '"fix/resign"' "$STATE"/freezes/*.json)
+G_LOCK=$(grep -l '"fix/resign"' "$STATE"/locks/*.json)
+G_ID=$(basename "$G_LOCK" .json)
+G_OLD=$(git -C "$G" rev-parse HEAD)
+G_OLD_A=$(git -C "$G" rev-parse HEAD~1)
+G_BASE=$(git -C "$G" rev-parse HEAD~2)
+G_BASELINE_SHA=$(sha_of "$G_BASELINE")
+G_LOCK_SHA=$(sha_of "$G_LOCK")
+g() { bash -c "cd '$G' && $*"; }
+g_untouched() { test "$(sha_of "$G_BASELINE") $(sha_of "$G_LOCK")" == "$G_BASELINE_SHA $G_LOCK_SHA"; }
+resign_from() { git -C "$G" rebase -q --exec 'git commit -q --amend --no-edit -S' "$1"; }
+
+resign_from "$G_BASE"
+G_NEW=$(git -C "$G" rev-parse HEAD)
+expect_ok "a dry run accepts re-signed commits" g gh-draft refreeze -n .prs/resign.md
+expect_out "listing both pairs" "${G_OLD:0:12} -> ${G_NEW:0:12}  fix: resign, b"
+expect_out "with the new signature" "Signature of ${G_NEW:0:12}: good"
+expect_out "and the lock swap" "Lock: ${G_ID:0:12} -> [0-9a-f]{12}"
+expect_out "and commands to compare, from each side's base" \
+    "git range-diff ${G_BASE:0:12}\\.\\.${G_OLD:0:12} ${G_BASE:0:12}\\.\\.${G_NEW:0:12}"
+expect_out "per commit pair" "diff <\\(git cat-file commit ${G_OLD_A:0:12}\\)"
+G_FP=$(sed -n 's/^New fingerprint: //p' "$OUT")
+check "and changes nothing" g_untouched
+check "the printed range-diff shows the same patches" bash -c \
+    "cd '$G' && git range-diff ${G_BASE:0:12}..${G_OLD:0:12} ${G_BASE:0:12}..${G_NEW:0:12} | grep -c ' = ' | grep -qx 2"
+check "the printed diff is empty" git -C "$G" diff --quiet "${G_OLD:0:12}" "${G_NEW:0:12}"
+expect_fail "without a terminal it refuses" g "setsid -w gh-draft refreeze .prs/resign.md < /dev/null"
+
+git -C "$G" commit -q --amend -S -m "fix: resign, b (reworded)"
+expect_fail "a changed message is refused" g gh-draft refreeze -n .prs/resign.md
+expect_out "as such" "is not a re-signed copy of a frozen commit"
+expect_out "with commands to compare" "git range-diff ${G_BASE:0:12}\\.\\.${G_OLD:0:12} "
+git -C "$G" reset -q --hard "$G_NEW"
+echo changed > "$G/resign-b.txt" && git -C "$G" commit -q --amend -S -a --no-edit
+expect_fail "changed content is refused" g gh-draft refreeze -n .prs/resign.md
+expect_out "as such" "trees are not the same"
+git -C "$G" reset -q --hard "$G_NEW"
+git -C "$G" commit -q --allow-empty -S -m "fix: resign, more"
+expect_fail "an extra commit is refused" g gh-draft refreeze -n .prs/resign.md
+expect_out "as such" "3 unpublished commit\\(s\\) where the freeze had 2"
+git -C "$G" reset -q --hard "$G_NEW"
+git -C "$G" -c commit.gpgsign=false commit -q --amend --no-edit
+expect_fail "a new commit without a signature is refused" g gh-draft refreeze -n .prs/resign.md
+expect_out "as such" "no good signature"
+git -C "$G" reset -q --hard "$G_NEW"
+echo x >> "$G/resign-a.txt"
+expect_fail "a tracked change is still refused" g gh-draft refreeze -n .prs/resign.md
+git -C "$G" checkout -q resign-a.txt
+check "every refusal left the baseline and the lock alone" g_untouched
+
+expect_ok "a confirmed refreeze of re-signed commits succeeds" g \
+    "python3 '$T/tty-run' '${G_FP:0:12}' '' gh-draft refreeze .prs/resign.md"
+expect_out "and passes the integrity check" "PASS: branch, commit, checkout, ignored draft and extras match"
+G_NEW_LOCK=$(grep -l "\"commit\": \"$G_NEW\"" "$STATE"/locks/*.json)
+G_NEW_ID=$(basename "$G_NEW_LOCK" .json)
+expect_out "with the new lock active" "Publication lock: active \\(lock ${G_NEW_ID:0:12}"
+check "the old lock is gone" test ! -e "$G_LOCK"
+check "the new lock still protects the old commits" bash -c \
+    "grep -q '\"$G_OLD\"' '$G_NEW_LOCK' && grep -q '\"$G_OLD_A\"' '$G_NEW_LOCK' && grep -q '\"resigned_from\": \"$G_ID\"' '$G_NEW_LOCK'"
+check "the old baseline and lock are archived byte for byte" bash -c \
+    "ls $STATE/archive/*/*-freeze-*.json | xargs sha256sum | grep -q $G_BASELINE_SHA &&
+     sha256sum $STATE/archive/*/*-lock-$G_ID.json | grep -q $G_LOCK_SHA"
+check "both audit logs record it" bash -c \
+    "grep -q '\"event\": \"resigned\"' '$STATE/publications/$G_ID.jsonl' &&
+     grep -q '\"event\": \"resigned\"' '$STATE/publications/$G_NEW_ID.jsonl'"
+expect_ok "verify passes" g gh-draft verify .prs/resign.md --expect "$G_FP"
+expect_ok "gh-draft locks lists one lock for the branch" gh-draft locks
+cp "$OUT" "$T/locks-list"
+check "with the new commit" bash -c "grep 'fix/resign' '$T/locks-list' | grep -q '${G_NEW:0:12}' && test \$(grep -c 'fix/resign' '$T/locks-list') -eq 1"
+expect_fail "the branch is still refused" git -C "$G" push origin fix/resign
+expect_fail "the old commit is still refused" git -C "$G" push origin "$G_OLD:refs/heads/old-copy"
+expect_fail "the new commit is refused under another name" git -C "$G" push origin "$G_NEW:refs/heads/new-copy"
+expect_ok "publish accepts the re-signed freeze" g gh-draft publish -n .prs/resign.md
+
+# A second re-sign together with a draft edit, interrupted before the end.
+resign_from "$G_BASE"
+G_NEW2=$(git -C "$G" rev-parse HEAD)
+echo "Edited." >> "$G/.prs/resign.md"
+expect_ok "a re-sign with a draft edit is accepted" g gh-draft refreeze -n .prs/resign.md
+expect_out "showing the draft change" "Draft SHA-256: "
+G_FP2=$(sed -n 's/^New fingerprint: //p' "$OUT")
+cp "$G_BASELINE" "$T/resign-baseline"
+cp "$G_NEW_LOCK" "$T/resign-lock"
+expect_ok "a second confirmed re-sign" g "python3 '$T/tty-run' '${G_FP2:0:12}' '' gh-draft refreeze .prs/resign.md"
+G_NEW2_LOCK=$(grep -l "\"commit\": \"$G_NEW2\"" "$STATE"/locks/*.json)
+# Back to the state after the new lock was written: two locks, the old baseline.
+install -m 600 "$T/resign-lock" "$G_NEW_LOCK"
+install -m 600 "$T/resign-baseline" "$G_BASELINE"
+expect_fail "half done, verify fails" g gh-draft verify .prs/resign.md
+expect_fail "and the branch stays refused" git -C "$G" push origin fix/resign
+expect_ok "a dry run reports the resume" g gh-draft refreeze -n .prs/resign.md
+expect_out "as such" "Resuming the refreeze of re-signed commits"
+expect_ok "a rerun finishes it without asking" g "setsid -w gh-draft refreeze .prs/resign.md < /dev/null"
+check "leaving only the newest lock" bash -c "test ! -e '$G_NEW_LOCK' && test -e '$G_NEW2_LOCK'"
+expect_ok "then verify passes" g gh-draft verify .prs/resign.md --expect "$G_FP2"
+# Back to the state after the baseline was replaced: two locks, the new baseline.
+install -m 600 "$T/resign-lock" "$G_NEW_LOCK"
+expect_ok "a rerun removes the old lock" g "setsid -w gh-draft refreeze .prs/resign.md < /dev/null"
+check "leaving only the newest lock" test ! -e "$G_NEW_LOCK"
+expect_ok "and verify passes" g gh-draft verify .prs/resign.md --expect "$G_FP2"
+check "the first re-signed commits are still protected" grep -q "\"$G_NEW\"" "$G_NEW2_LOCK"
+check "as are the frozen ones" grep -q "\"$G_OLD\"" "$G_NEW2_LOCK"
+# A rebase onto a new base, with new build output: refused, with the commands to compare.
+( cd "$M" && git pull -q --ff-only origin main && echo three >> file.txt && git commit -qam "main: three" &&
+  git push -q origin main ) > /dev/null 2>&1
+git -C "$T/proj" fetch -q origin
+G_MAIN=$(git -C "$T/proj" rev-parse origin/main)
+git -C "$G" rebase -q origin/main
+mkdir -p "$G/build" && echo out > "$G/build/out"
+expect_fail "a rebase onto a new base is refused" g gh-draft refreeze -n .prs/resign.md
+expect_out "naming what changed" "also changed: .*extras"
+expect_out "with a range-diff from each side's base" \
+    "git range-diff ${G_BASE:0:12}\\.\\.${G_NEW2:0:12} ${G_MAIN:0:12}\\.\\.[0-9a-f]{12}"
+expect_out "and a file diff that includes the new base" "every file difference"
+rm -r "$G/build"
+git -C "$G" reset -q --hard "$G_NEW2"
+expect_ok "back on the frozen commits, nothing to refreeze" g gh-draft refreeze -n .prs/resign.md
+expect_out "as such" "Nothing to refreeze"
+
 echo "# the one-shot authorization"
 new_frozen auth
 A="$T/proj/fix/auth"

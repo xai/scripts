@@ -30,6 +30,7 @@ usage() {
 Usage: gh-draft [options] <draft.md>
    or: gh-draft get [options] <number> [dest]
    or: gh-draft freeze <draft.md> [--expect SHA256]
+   or: gh-draft refreeze [-n] <draft.md> [--expect SHA256]
    or: gh-draft verify <draft.md> [--expect SHA256]
    or: gh-draft publish [-n] [--remote NAME] <draft.md>
    or: gh-draft locks
@@ -45,6 +46,15 @@ push that would publish the branch or its unpublished commits, from any
 worktree, under any ref name; plain gh-draft refuses the draft. Run freeze
 on a draft frozen before locks existed to register its lock from the
 existing baseline. verify reports whether the lock and the hook are active.
+refreeze accepts an edited ignored draft into an active freeze: it refuses
+any other change (HEAD, branch, tracked or other ignored files), archives the
+old baseline and lock under ~/.local/state/gh-draft/archive, asks on the
+terminal for the new fingerprint, and replaces both in place, so the lock
+never lapses. Run it again if it is interrupted. refreeze also accepts a HEAD
+that only re-signs the frozen commits (same tree, parents, author, committer
+and message; only signatures and commit dates differ): the new commit gets a
+new lock that also protects the old commits, written before the old lock is
+removed. A dry run (-n) prints commands to compare the commits yourself.
 Nothing unlocks a freeze except 'gh-draft publish': it checks the freeze,
 shows the destination, asks on the terminal (no --yes), authorizes exactly
 one push of the frozen commit, creates the PR, and only then releases the
@@ -1194,6 +1204,7 @@ run_update() {
 IFS= read -r -d '' GH_DRAFT_LOCK_PY <<'PY_LOCK' || true
 """gh-draft's local-only commands: freeze, verify, publication locks, pre-push check."""
 import argparse
+import fcntl
 import hashlib
 import hmac
 import json
@@ -1219,8 +1230,10 @@ HOOK_MARKER = "gh-draft-publication-lock"
 CHECKER = Path.home() / "Git/xai/scripts/main/gh-draft"
 OID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 LOCK_ID = re.compile(r"[0-9a-f]{64}")
+ARCHIVE = STATE / "archive"
 EVENTS = ("authorized", "authorization-used", "authorization-revoked", "authorization-expired",
-          "push-failed", "pushed", "pr-failed", "pr-created", "pr-found", "completed")
+          "push-failed", "pushed", "pr-failed", "pr-created", "pr-found", "completed", "refrozen",
+          "resigned")
 
 
 def snapshot(root, draft):
@@ -1365,6 +1378,37 @@ def write_record(path, record):
         os.link(temporary, path)
     finally:
         os.unlink(temporary)
+
+
+def fsync_directory(directory):
+    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def write_new(path, data):
+    """Write a new private file; never replaces an existing one."""
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, "wb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def replace_file(path, expected, data):
+    """Swap PATH's content from EXPECTED to DATA with one rename, so PATH never goes missing."""
+    if read_private(path) != expected:
+        raise ValueError(f"Changed while refreezing: {path}")
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    write_new(temporary, data)
+    try:
+        os.replace(temporary, path)
+    except BaseException:
+        os.unlink(temporary)
+        raise
+    fsync_directory(path.parent)
 
 
 def append_event(lock_id, event, **fields):
@@ -1547,7 +1591,7 @@ def check_conflicts(root, baseline_name, family, branch, commit):
             continue
         if other["branch"] == branch and same_repository(other, family, root) and not completed(other):
             raise ValueError(f"The branch already has an active publication lock ({short(other['id'])}). "
-                             "Locks are never replaced; see 'Recovery' in gh-draft-publication-lock.md")
+                             "Locks are not re-created; see 'Recovery' in gh-draft-publication-lock.md")
     return identifier
 
 
@@ -1683,6 +1727,381 @@ def migrate(root, draft, path, args):
     except ValueError as error:
         raise ValueError(f"{error}. The lock protects the frozen commit from the baseline; "
                          "the baseline was not changed") from None
+
+
+def confirm_on_terminal(prompt, answer):
+    """Ask on the terminal itself, so neither a pipe nor a missing terminal can answer."""
+    try:
+        # Unbuffered binary: a buffered text stream opened for update needs a seekable file.
+        terminal = open("/dev/tty", "r+b", buffering=0)
+    except OSError:
+        raise ValueError("gh-draft refreeze asks for confirmation on a terminal, and there is none") from None
+    with terminal:
+        terminal.write(prompt.encode())
+        return terminal.readline().decode(errors="replace").strip() == answer
+
+
+def cmd_refreeze(args):
+    """Accept an edited ignored draft, or re-signed commits, into an active freeze.
+
+    For an edited draft the lock and the baseline keep their paths and are each
+    replaced with one rename, after copies of both go to the archive, so the
+    branch is never unprotected. Everything except the ignored draft must match
+    the baseline. Re-signed commits get a new lock (its id names the commit),
+    written before the old one is removed; see resign().
+    """
+    root, draft = locate(args.file)
+    path = baseline_path(root, draft, False)
+    if args.dry_run:
+        return refreeze(root, draft, path, args)
+    private_dir(STATE)
+    mutex = os.open(STATE / ".refreeze.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(mutex, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("Another refreeze is running") from None
+        refreeze(root, draft, path, args)
+    finally:
+        os.close(mutex)
+
+
+def refreeze(root, draft, path, args):
+    old_baseline = read_private(path)
+    saved = json.loads(old_baseline)
+    if not isinstance(saved, dict) or saved.get("path") != draft:
+        raise ValueError(f"The baseline does not describe this draft: {path}")
+    claims = [lock for lock in load_locks() if lock["baseline"] == path.name and not lock["implicit"]]
+    if len(claims) > 1:
+        return finish_resign(root, draft, path, saved, old_baseline, claims, args)
+    lock = lock_for(path)
+    if lock["implicit"]:
+        raise ValueError("The freeze has no registered publication lock; run 'gh-draft freeze <draft>' "
+                         "once to register it, then refreeze")
+    if completed(lock):
+        raise ValueError("Already published; a published freeze is not refrozen")
+    if (lock["branch"], lock["commit"]) != (saved.get("branch"), saved.get("commit")):
+        raise ValueError("The lock does not belong to this baseline")
+    family = sorted(out("rev-list", "--max-parents=0", lock["commit"], cwd=root).split())
+    if lock_id(family, lock["branch"], lock["commit"]) != lock["id"]:
+        raise ValueError("The lock does not belong to this repository")
+    if present(AUTHORIZATIONS / f"{lock['id']}.json"):
+        raise ValueError("A publication of this lock is in progress; let it finish or expire first")
+    lock_path = LOCKS / f"{lock['id']}.json"
+    old_lock = read_private(lock_path)
+
+    actual = snapshot(root, draft)
+    digest = fingerprint(actual)
+    history = lock.get("refrozen") or []
+    # An interrupted refreeze replaced the lock but not the baseline.
+    resume = lock.get("fingerprint") != fingerprint(saved)
+    if resume and not (history and history[-1].get("from") == fingerprint(saved)
+                       and history[-1].get("to") == digest == lock.get("fingerprint")):
+        raise ValueError("The lock does not belong to this baseline")
+    changed = [key for key in sorted(set(saved) | set(actual)) if saved.get(key) != actual.get(key)]
+    if not changed:
+        print("Nothing to refreeze: the checkout and the draft match the baseline.")
+        report_protection(root, lock, False)
+        print(f"SHA-256: {digest}")
+        return
+    # A changed tracked checkout goes there too, to be refused with the commands to compare.
+    if "commit" in changed and set(changed) <= {"commit", "draft", "checkout"} and not resume:
+        return resign(root, draft, path, saved, old_baseline, lock, old_lock, actual, args)
+    if changed != ["draft"]:
+        if "commit" in changed:
+            print_comparison(root, saved["commit"], actual["commit"], [], accepted=False)
+        raise ValueError("Only the ignored draft may change; also changed: "
+                         + ", ".join(key for key in changed if key != "draft"))
+    if args.expect is not None and args.expect != digest:
+        raise ValueError(f"Fingerprint differs from the pinned SHA-256: {digest}")
+
+    content = (root / draft).read_bytes()
+    print(f"Refreeze: {draft} on {lock['branch']} at {lock['commit'][:12]}")
+    print(f"Lock: {short(lock['id'])}, stays active throughout")
+    print(f"Draft SHA-256: {lock.get('draft_sha256') or 'not recorded'} -> {hashlib.sha256(content).hexdigest()}")
+    print(f"Old fingerprint: {fingerprint(saved)}")
+    print(f"New fingerprint: {digest}")
+    if resume:
+        print("Resuming: the lock already names the new fingerprint; the baseline is replaced next.")
+    if args.dry_run:
+        print("Dry run: nothing changed.")
+        return
+    sys.stdout.flush()
+    if not confirm_on_terminal("Type the first 12 characters of the new fingerprint to confirm: ", digest[:12]):
+        raise ValueError("Not confirmed; nothing changed")
+
+    # Check again after the prompt, and tie the draft bytes to the snapshot.
+    if snapshot(root, draft) != actual:
+        raise ValueError("The checkout changed while waiting for confirmation; nothing changed")
+    content = (root / draft).read_bytes()
+    if draft_digest(draft, (root / draft).lstat().st_mode, content) != actual["draft"]:
+        raise ValueError("The draft changed while refreezing; nothing changed")
+
+    if not resume:
+        kept_baseline, kept_lock = archive_copies(path, old_baseline, lock_path, old_lock)
+        record = json.loads(old_lock)
+        record.update(fingerprint=digest, draft_sha256=hashlib.sha256(content).hexdigest(),
+                      refrozen=history + [{"from": fingerprint(saved), "to": digest, "time": now(),
+                                           "baseline_archive": str(kept_baseline),
+                                           "lock_archive": str(kept_lock)}])
+        replace_file(lock_path, old_lock, (json.dumps(record, sort_keys=True, indent=1) + "\n").encode())
+        append_event(lock["id"], "refrozen", **{"from": fingerprint(saved), "to": digest,
+                                                "draft": draft, "commit": lock["commit"]})
+        print(f"Archived: {kept_baseline}")
+        print(f"Archived: {kept_lock}")
+    replace_file(path, old_baseline, json.dumps(actual, sort_keys=True).encode())
+    print(f"Refrozen: {path}")
+    integrity(root, draft, read_record(path), digest)
+    report_protection(root, registered_lock(lock["id"]), False)
+
+
+# --- refreeze of re-signed commits ------------------------------------------
+
+SIGNATURE_HEADERS = (b"gpgsig", b"gpgsig-sha256")
+
+
+def unsigned_form(oid, root, renamed):
+    """The commit object without its signature and commit timestamp, parents renamed by RENAMED.
+
+    Two commits with the same form differ in nothing but the signature and the
+    commit date: same tree, parents, author, committer identity and message.
+    """
+    raw = git("cat-file", "commit", oid, cwd=root).stdout
+    header, separator, message = raw.partition(b"\n\n")
+    kept, skipping = [], False
+    for line in header.split(b"\n"):
+        if line.startswith(b" "):
+            if not skipping:
+                kept.append(line)
+            continue
+        name, _, value = line.partition(b" ")
+        skipping = name in SIGNATURE_HEADERS
+        if skipping:
+            continue
+        if name == b"parent":
+            value = renamed.get(value.decode(), value.decode()).encode()
+        elif name == b"committer":
+            value = value.rsplit(b" ", 2)[0]
+        kept.append(name + b" " + value)
+    return b"\n".join(kept) + separator + message
+
+
+def resigned_pairs(root, old, new):
+    """(frozen, new) per unpublished commit, parents first, if NEW re-signs OLD's commits."""
+    if git("cat-file", "-e", old + "^{commit}", cwd=root, check=False).returncode:
+        raise ValueError("the frozen commit is no longer in this repository")
+
+    def unpublished_list(commit):
+        return out("rev-list", "--reverse", "--topo-order", commit, "--not", "--remotes", cwd=root).split()
+
+    olds, news = unpublished_list(old), unpublished_list(new)
+    if not news:
+        raise ValueError("the new commit is already on a remote-tracking ref")
+    if len(olds) != len(news):
+        raise ValueError(f"the branch has {len(news)} unpublished commit(s) where the freeze had {len(olds)}")
+    if out("rev-parse", old + "^{tree}", cwd=root) != out("rev-parse", new + "^{tree}", cwd=root):
+        raise ValueError("the content differs (the trees are not the same)")
+    forms = {}
+    for oid in olds:
+        forms.setdefault(unsigned_form(oid, root, {}), []).append(oid)
+    renamed = {}
+    for oid in news:
+        matches = [o for o in forms.get(unsigned_form(oid, root, renamed), []) if o not in renamed.values()]
+        if not matches:
+            raise ValueError(f"{oid[:12]} ({subject(root, oid)}) is not a re-signed copy of a frozen commit: "
+                             "its parents, author, committer or message differ")
+        renamed[oid] = matches[0]
+    if renamed[new] != old:
+        raise ValueError("the branch tip is not a re-signed copy of the frozen tip")
+    return [(renamed[oid], oid) for oid in news]
+
+
+def subject(root, commit):
+    return out("log", "-1", "--format=%s", commit, cwd=root)
+
+
+def signature(root, commit):
+    """(status, signer, key) as git reports them; status G or U is a good signature."""
+    return tuple((out("log", "-1", "--format=%G?%x1f%GS%x1f%GK", commit, cwd=root)
+                  .split("\x1f") + ["", ""])[:3])
+
+
+def describe_signature(found):
+    status, signer, key = found
+    if status == "N":
+        return "none"
+    return (f"{'good' if status in ('G', 'U') else 'NOT good'} ({status}), "
+            f"{signer or 'unknown signer'}, key {key or 'unknown'}")
+
+
+def branch_base(root, commit):
+    """The first parent of COMMIT's lowest unpublished commit, or None."""
+    try:
+        lowest = out("rev-list", "--reverse", "--topo-order", commit, "--not", "--remotes", cwd=root).split()
+        parents = out("rev-list", "--parents", "-n", "1", lowest[0], cwd=root).split()[1:] if lowest else []
+    except ValueError:
+        return None
+    return parents[0] if parents else None
+
+
+def print_comparison(root, old, new, pairs, accepted=True):
+    """Read-only commands to compare the frozen commits with HEAD by hand.
+
+    The range-diff names each side's own base, so a rebase onto a new base
+    compares the branch's patches without the upstream commits in between.
+    """
+    old_base, new_base = branch_base(root, old), branch_base(root, new)
+    if old_base and new_base:
+        range_diff = f"git range-diff {old_base[:12]}..{old[:12]} {new_base[:12]}..{new[:12]}"
+    else:
+        range_diff = f"git range-diff {old[:12]}...{new[:12]}"
+    print(f"Compare them yourself, in {root}:")
+    print(f"  {range_diff}   # per commit: '=' the same patch, '!' a changed one")
+    if accepted:
+        print(f"  git diff {old[:12]} {new[:12]}   # no output: the same files")
+    else:
+        print(f"  git diff {old[:12]} {new[:12]}   # every file difference, a new base's changes included")
+    for frozen, resigned in pairs or [(old, new)]:
+        print(f"  diff <(git cat-file commit {frozen[:12]}) <(git cat-file commit {resigned[:12]})"
+              + ("   # only the committer date and gpgsig differ" if accepted else ""))
+    print(f"  git log --show-signature -1 {new[:12]}")
+
+
+def archive_copies(path, old_baseline, lock_path, old_lock):
+    stamp = time.strftime("%Y%m%dT%H%M%S") + f".{time.time_ns() % 1_000_000_000:09d}"
+    archive = private_dir(private_dir(ARCHIVE, create=True) / time.strftime("%Y-%m-%d"), create=True)
+    kept_baseline = archive / f"{stamp}-freeze-{path.name}"
+    kept_lock = archive / f"{stamp}-lock-{lock_path.name}"
+    write_new(kept_baseline, old_baseline)
+    write_new(kept_lock, old_lock)
+    fsync_directory(archive)
+    return kept_baseline, kept_lock
+
+
+def retire_lock(lock):
+    """Remove a lock that a newer lock for the same baseline replaces."""
+    path = LOCKS / f"{lock['id']}.json"
+    validate_lock(read_record(path), path)
+    os.unlink(path)
+    fsync_directory(LOCKS)
+
+
+def resign(root, draft, path, saved, old_baseline, lock, old_lock, actual, args):
+    """Accept re-signed copies of the frozen commits: only signatures and commit dates differ.
+
+    The lock id names the commit, so the new commit gets a new lock. It also
+    protects the old commits, and it is written before the baseline is
+    replaced and the old lock removed: the branch is never unprotected. An
+    interrupted run leaves two locks for the baseline; finish_resign() completes it.
+    """
+    old, new = saved["commit"], actual["commit"]
+    try:
+        pairs = resigned_pairs(root, old, new)
+    except ValueError as error:
+        print_comparison(root, old, new, [], accepted=False)
+        raise ValueError(f"HEAD moved from {old[:12]} to {new[:12]}, and {error}. refreeze accepts a changed "
+                         "HEAD only when it re-signs the frozen commits; see 'Recovery' in "
+                         "gh-draft-publication-lock.md") from None
+    if actual["checkout"] != saved["checkout"]:
+        raise ValueError("The tracked files differ from the baseline although the trees match")
+    family = sorted(out("rev-list", "--max-parents=0", new, cwd=root).split())
+    if family != sorted(lock["family"]):
+        raise ValueError("The new commit has other root commits than the lock")
+    found = signature(root, new)
+    if found[0] not in ("G", "U"):
+        raise ValueError(f"The new commit has no good signature (git reports '{found[0]}')")
+    digest = fingerprint(actual)
+    if args.expect is not None and args.expect != digest:
+        raise ValueError(f"Fingerprint differs from the pinned SHA-256: {digest}")
+    new_id = lock_id(family, actual["branch"], new)
+
+    content = (root / draft).read_bytes()
+    print(f"Refreeze, re-signed: {draft} on {lock['branch']}, {len(pairs)} commit(s)")
+    for frozen, resigned in pairs:
+        print(f"  {frozen[:12]} -> {resigned[:12]}  {subject(root, resigned)}")
+    print("Tree, parents, author, committer identity and message match; "
+          "only the signatures and commit dates differ.")
+    print(f"Signature of {new[:12]}: {describe_signature(found)} (was: {describe_signature(signature(root, old))})")
+    if actual["draft"] != saved["draft"]:
+        print(f"Draft SHA-256: {lock.get('draft_sha256') or 'not recorded'} -> "
+              f"{hashlib.sha256(content).hexdigest()}")
+    print(f"Lock: {short(lock['id'])} -> {short(new_id)}; the new lock also protects the old commits, "
+          "and the branch stays locked throughout")
+    print(f"Old fingerprint: {fingerprint(saved)}")
+    print(f"New fingerprint: {digest}")
+    print_comparison(root, old, new, pairs)
+    if args.dry_run:
+        print("Dry run: nothing changed.")
+        return
+    sys.stdout.flush()
+    if not confirm_on_terminal("Type the first 12 characters of the new fingerprint to confirm: ", digest[:12]):
+        raise ValueError("Not confirmed; nothing changed")
+
+    if snapshot(root, draft) != actual:
+        raise ValueError("The checkout changed while waiting for confirmation; nothing changed")
+    content = (root / draft).read_bytes()
+    if draft_digest(draft, (root / draft).lstat().st_mode, content) != actual["draft"]:
+        raise ValueError("The draft changed while refreezing; nothing changed")
+
+    lock_path = LOCKS / f"{lock['id']}.json"
+    kept_baseline, kept_lock = archive_copies(path, old_baseline, lock_path, old_lock)
+    protected, anchors = unpublished(new, root)
+    record = dict(
+        kind="publication-lock", version=1, id=new_id, origin="resigned", created=now(),
+        branch=actual["branch"], commit=new, family=family,
+        protected=protected + [oid for oid in lock["protected"] if oid not in protected],
+        anchors=anchors + [oid for oid in lock["anchors"] if oid not in anchors],
+        baseline=path.name, fingerprint=digest, draft=draft, draft_abs=str(root / draft),
+        draft_sha256=hashlib.sha256(content).hexdigest(), worktree=str(root),
+        common_dir=os.path.realpath(root / out("rev-parse", "--git-common-dir", cwd=root)),
+        resigned_from=lock["id"], refrozen=lock.get("refrozen") or [],
+        resigned=(lock.get("resigned") or []) + [dict(
+            from_lock=lock["id"], from_commit=old, to_commit=new, commits=[list(p) for p in pairs],
+            time=now(), baseline_archive=str(kept_baseline), lock_archive=str(kept_lock))])
+    write_record(LOCKS / f"{new_id}.json", record)
+    fsync_directory(LOCKS)
+    append_event(lock["id"], "resigned", commit=old, to_commit=new, to_lock=new_id)
+    append_event(new_id, "resigned", commit=new, from_commit=old, from_lock=lock["id"])
+    print(f"Archived: {kept_baseline}")
+    print(f"Archived: {kept_lock}")
+    print(f"Locked: {LOCKS / (new_id + '.json')}")
+    replace_file(path, old_baseline, json.dumps(actual, sort_keys=True).encode())
+    if read_private(lock_path) != old_lock:
+        raise ValueError(f"Changed while refreezing: {lock_path}")
+    retire_lock(lock)
+    print(f"Refrozen: {path}")
+    integrity(root, draft, read_record(path), digest)
+    report_protection(root, registered_lock(new_id), False)
+
+
+def finish_resign(root, draft, path, saved, old_baseline, claims, args):
+    """Complete an interrupted re-sign refreeze: two locks claim the baseline."""
+    newer = [lock for lock in claims if any(lock.get("resigned_from") == other["id"] for other in claims)]
+    if len(claims) != 2 or len(newer) != 1:
+        raise ValueError(f"{len(claims)} locks claim this baseline; see 'Recovery' in gh-draft-publication-lock.md")
+    new = newer[0]
+    old = next(lock for lock in claims if lock is not new)
+    if any(completed(lock) for lock in claims):
+        raise ValueError("Already published; a published freeze is not refrozen")
+    actual = snapshot(root, draft)
+    digest = fingerprint(actual)
+    if (actual["branch"], actual["commit"], digest) != (new["branch"], new["commit"], new["fingerprint"]):
+        raise ValueError(f"An interrupted refreeze of re-signed commits waits for {new['commit'][:12]} with the "
+                         f"fingerprint {new['fingerprint'][:12]}; restore that checkout and draft, then run "
+                         "refreeze again")
+    print(f"Resuming the refreeze of re-signed commits: lock {short(old['id'])} -> {short(new['id'])}")
+    if saved != actual and ((saved.get("branch"), saved.get("commit"), fingerprint(saved))
+                            != (old["branch"], old["commit"], old.get("fingerprint"))):
+        raise ValueError("The baseline matches neither lock")
+    if args.dry_run:
+        print("Dry run: nothing changed.")
+        return
+    if saved != actual:
+        replace_file(path, old_baseline, json.dumps(actual, sort_keys=True).encode())
+    retire_lock(old)
+    print(f"Refrozen: {path}")
+    integrity(root, draft, read_record(path), digest)
+    report_protection(root, registered_lock(new["id"]), False)
 
 
 def cmd_verify(args):
@@ -1878,8 +2297,7 @@ def cmd_publish_check(args):
     active, where = guard_status(root)
     if not active:
         raise ValueError(f"The pre-push guard is not active ({where})")
-    status, signer, key = (out("log", "-1", "--format=%G?%x1f%GS%x1f%GK", lock["commit"], cwd=root)
-                           .split("\x1f") + ["", ""])[:3]
+    status, signer, key = signature(root, lock["commit"])
     if status not in ("G", "U"):
         raise ValueError(f"The frozen commit has no good signature (git reports '{status}')")
     log = events(lock["id"])
@@ -1943,6 +2361,11 @@ def main():
         command.add_argument("file", type=Path)
         command.add_argument("--expect", help="require an independently recorded SHA-256")
         command.set_defaults(handler=handler)
+    command = commands.add_parser("refreeze")
+    command.add_argument("file", type=Path)
+    command.add_argument("--expect", help="require the new SHA-256, recorded independently")
+    command.add_argument("-n", "--dry-run", action="store_true", help="show what would change; change nothing")
+    command.set_defaults(handler=cmd_refreeze)
     commands.add_parser("locks").set_defaults(handler=cmd_locks)
     command = commands.add_parser("lock-check")
     command.add_argument("remote")
@@ -1984,7 +2407,7 @@ lock_py() { python3 -I -c "$GH_DRAFT_LOCK_PY" "$@"; }
 
 # Local-only commands exit before gh discovery, publication and write-back.
 case "${1:-}" in
-    freeze|verify|locks|lock-check) exec python3 -I -c "$GH_DRAFT_LOCK_PY" "$@" ;;
+    freeze|refreeze|verify|locks|lock-check) exec python3 -I -c "$GH_DRAFT_LOCK_PY" "$@" ;;
 esac
 
 # --- option parsing ---------------------------------------------------------
